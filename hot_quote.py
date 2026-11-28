@@ -57,13 +57,14 @@ class HotQuote:
         stream='depth20@100ms' if self.depth else 'bookTicker'
         try:
             ws=await self.connector(f'wss://fstream.binance.com/public/ws/{symbol.lower()}@{stream}',3)
-            slot=dict(ws=ws,symbol=symbol,leased=False,received=None)
+            slot=dict(ws=ws,symbol=symbol,leased=False,received=None,depth_seed=None)
             self.slot=slot
             expected='depthUpdate' if self.depth else 'bookTicker'
             while True:
                 msg=json.loads(await asyncio.wait_for(ws.recv(),timeout=5))
                 if isinstance(msg,dict) and msg.get('e')==expected and msg.get('s')==symbol:
                     slot['received']=time.monotonic()
+                    if self.depth:slot['depth_seed']=msg
                 await asyncio.sleep(0)
         except asyncio.CancelledError:raise
         except Exception:
@@ -78,20 +79,20 @@ class HotQuote:
         slot=self.slot
         return bool(slot and slot['ws'].state is State.OPEN and slot['received'] is not None and 0<=time.monotonic()-slot['received']<=1)
 
-    async def take(self,symbol):
+    async def take(self,symbol,with_seed=False):
         slot=self.slot
         if not self.ready() or slot['symbol']!=symbol:return None
         # recv cancellation is safe in websockets. Wait for the sole reader to
         # exit before passing ownership; no cached quote is used for entry.
         slot['leased']=True;self.slot=None
         self.task.cancel()
-        ws=slot['ws']
+        ws=slot['ws'];seed=slot['depth_seed'] if with_seed else None
         try:
             await asyncio.gather(self.task,return_exceptions=True)
         except BaseException:
             await close_socket(ws)
             raise
-        return ws
+        return (ws,seed) if with_seed else ws
 
     async def stop(self):
         if self.task is not None:
@@ -128,10 +129,10 @@ class HotPool:
     def ready_symbols(self):
         return sorted(s for s,h in self.slots.items() if h.ready())
 
-    async def take(self,symbol):
+    async def take(self,symbol,with_seed=False):
         h=self.slots.get(symbol)
         if h is None:return None
-        return await h.take(symbol)
+        return await h.take(symbol,with_seed)
 
     async def stop(self):
         self.closed=True

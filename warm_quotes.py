@@ -33,6 +33,8 @@ class WarmPool:
     def hot_ready(self):return self.hot.ready_symbols()
     async def take_hot(self,e,symbol):
         return await self.hot.take(symbol) if e=='binance' else None
+    async def take_hot_seeded(self,e,symbol):
+        return await self.hot.take(symbol,with_seed=True) if e=='binance' else None
     def take(self,e):
         ws=self.slots.get(e)
         if ws is not None and ws.state is State.OPEN:

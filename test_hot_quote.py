@@ -6,6 +6,8 @@ from types import SimpleNamespace
 from websockets.protocol import State
 from hot_quote import HotQuote,HotPool,select_hint,select_hints
 from quote_entry import acquire
+from depth_book import DepthBook
+from entry_book_context import capture_depth,hot_pair_usable
 
 class Socket:
     state=State.OPEN
@@ -57,6 +59,48 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         result=await acquire('binance','XUSDT',Pool(),time.monotonic()+1,connect,lambda *a:{},lambda m,r:m.get('quote'),bool)
         self.assertEqual(result,(ws,1,'hot'));self.assertEqual(ws.sent,0)
         await task;await h.stop();await ws.close()
+    async def test_seed_is_history_and_fresh_frame_required(self):
+        import json
+        ws=Socket()
+        async def connect(*args):return ws
+        h=HotQuote(connect,True);h.update('XUSDT')
+        now=int(time.time()*1000)
+        def frame(seq,at,pu):
+            return dict(e='depthUpdate',s='XUSDT',E=at,T=at,u=seq,pu=pu,b=[['99','2']],a=[['101','2']])
+        seed=frame(10,now-100,9);new=frame(11,now,10)
+        await ws.queue.put(json.dumps(seed))
+        for _ in range(100):
+            if h.ready():break
+            await asyncio.sleep(.001)
+        self.assertTrue(h.ready())
+        class Pool:
+            async def take_hot_seeded(self,e,s):return await h.take(s,True)
+            async def take_hot(self,e,s):raise AssertionError('expected seed lease')
+            def take(self,e):raise AssertionError('unneeded warm')
+        book=DepthBook('binance','XUSDT');history=[]
+        def parse(m,r):
+            q=book.update(m);history.append(capture_depth(book,q));return q
+        seen=[]
+        def accept(q):seen.append(q[5]);return True
+        async def feed():
+            await asyncio.sleep(.01);await ws.queue.put(json.dumps(new))
+        task=asyncio.create_task(feed())
+        try:
+            _,q,route=await acquire('binance','XUSDT',Pool(),time.monotonic()+1,connect,lambda *a:{},parse,accept,True,seed_hot=True)
+            self.assertEqual((q[5],route,seen),(11,'hot',[11]))
+            self.assertTrue(hot_pair_usable(history[0],history[1],now-10,now+10))
+            self.assertFalse(hot_pair_usable(history[0],history[1],now+1,now+10))
+            self.assertFalse(hot_pair_usable(history[0],history[1],now-10,now+301))
+        finally:
+            await task;await h.stop();await ws.close()
+    def test_hot_pair_boundaries(self):
+        p=(1000,10);q=(1100,11)
+        self.assertTrue(hot_pair_usable(p,q,1050,1200))
+        self.assertFalse(hot_pair_usable(p,(1049,11),1000,1100))
+        self.assertFalse(hot_pair_usable(p,(1301,11),1000,1301))
+        self.assertFalse(hot_pair_usable(p,(1100,10),1000,1200))
+        self.assertFalse(hot_pair_usable(p,q,1251,1300))
+        self.assertFalse(hot_pair_usable(None,q,1050,1200))
     async def test_pool_bound_and_independent_handoff(self):
         sockets={}
         async def connect(url,*args):

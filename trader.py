@@ -21,7 +21,7 @@ from risk_budget import INITIAL,RISK,minimum_budget,daily_budget
 from reverse_trade import reverse_plan, reverse_net_exit
 from paper_execution import RuleCache,setting,order_qty,ioc,apply_entry,net_pnl,entry_limit
 from impulse_quality import entry_gate
-from entry_book_context import capture_depth
+from entry_book_context import capture_depth, hot_pair_usable
 from entry_trade_match import read_tape
 from market_universe import admitted as universe_admitted
 
@@ -304,23 +304,32 @@ async def session(s,ledger,pool=None):
         if remaining<=0:
             ledger.record(s,'signal_expired');return
         async with asyncio.timeout(min(1,remaining)) as admission_timeout:
-            parse_route=None
+            parse_route=None;last_quote=None
             def entry_parse(msg,attempt_route):
-                nonlocal book,parse_route
+                nonlocal book,parse_route,last_quote,previous_depth,previous_transaction_at
                 if attempt_route!=parse_route:
                     book=DepthBook(exchange,symbol) if DEPTH else None
-                    parse_route=attempt_route
-                return quote_from(msg)
+                    parse_route=attempt_route;last_quote=None;previous_depth=None;previous_transaction_at=None
+                old=capture_depth(book,last_quote) if QUALITY and attempt_route=='hot' and book is not None and last_quote is not None else None
+                old_tx=book.transaction_at if old is not None else None
+                result=quote_from(msg)
+                if result is not None:
+                    previous_depth=old;previous_transaction_at=old_tx;last_quote=result
+                return result
             def accept(q):
                 now=NOW()
                 return fresh(q[0],now,250 if QUALITY else 1000) and q[0]>=s['signal_at']-250
-            ws,q,route=await acquire(exchange,symbol,pool,time.monotonic()+min(1,remaining),connect,subscription,entry_parse,accept,DEPTH,trace=trace)
+            ws,q,route=await acquire(exchange,symbol,pool,time.monotonic()+min(1,remaining),connect,subscription,entry_parse,accept,DEPTH,trace=trace,seed_hot=QUALITY and DEPTH)
             if QUALITY and book is not None:
-                previous_depth=capture_depth(book,q)
-                previous_transaction_at=book.transaction_at
+                reuse=route=='hot' and hot_pair_usable(previous_depth,capture_depth(book,q),s['signal_at'],NOW())
+                trace['depth_sample_source']='hot_pair' if reuse else 'post_acquisition'
+                if reuse:trace['depth_sample_wait_ms']=0.
+                else:
+                    previous_depth=capture_depth(book,q)
+                    previous_transaction_at=book.transaction_at
                 # Spend at most 120ms and reserve 40ms of the original admission deadline.
                 left=min(.12,max(0.,admission_timeout.when()-time.monotonic()-.04))
-                if left>=.05:
+                if not reuse and previous_depth is not None and left>=.05:
                     sample_started=time.monotonic()
                     try:
                         async with asyncio.timeout(left):

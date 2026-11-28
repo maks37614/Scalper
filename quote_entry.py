@@ -11,13 +11,18 @@ async def close_socket(ws,timeout=.3):
             if transport is not None:transport.abort()
             if asyncio.current_task().cancelling():raise asyncio.CancelledError
 
-async def acquire(exchange,symbol,pool,deadline,connector,subscription,parse,accept,depth=False,trace=None):
+async def acquire(exchange,symbol,pool,deadline,connector,subscription,parse,accept,depth=False,trace=None,seed_hot=False):
     trace={} if trace is None else trace
     started=time.monotonic()
     # Lease each route lazily, so an unused warm socket stays in its pool.
     routes=('hot','warm','cold') if pool is not None and hasattr(pool,'take_hot') else ('warm','cold') if pool is not None else ('cold',)
     for route in routes:
-        ws=await pool.take_hot(exchange,symbol) if route=='hot' else pool.take(exchange) if route=='warm' else None
+        seed=None
+        if route=='hot' and seed_hot and hasattr(pool,'take_hot_seeded'):
+            lease=await pool.take_hot_seeded(exchange,symbol)
+            ws,seed=lease if lease is not None else (None,None)
+        else:
+            ws=await pool.take_hot(exchange,symbol) if route=='hot' else pool.take(exchange) if route=='warm' else None
         if route=='hot':trace['hot_available']=ws is not None
         if route=='warm':trace['warm_available']=ws is not None
         if route!='cold' and ws is None:continue
@@ -42,6 +47,10 @@ async def acquire(exchange,symbol,pool,deadline,connector,subscription,parse,acc
                     trace['phase']='subscribe'
                     await ws.send(json.dumps(subscription(exchange,symbol,depth)))
                 trace['phase']='quote'
+                if seed is not None:
+                    # Only initialize historical book context. Never accept the seed as an entry quote.
+                    parse(seed,route)
+                    trace['hot_seed']=True
                 while True:
                     msg=json.loads(await ws.recv())
                     if isinstance(msg,dict) and (msg.get('success') is False or 'code' in msg and 'msg' in msg):raise RuntimeError('subscription rejected')

@@ -74,6 +74,14 @@ def capture_depth(book,quote):
     return (quote[0],quote[5],(quote[1]+quote[2])/2,tuple(book.side(True)),tuple(book.side(False)))
 
 
+def hot_pair_usable(previous,current,signal_at,now):
+    """A consecutive HOT pair may replace the extra wait, never the fresh entry frame."""
+    if previous is None or current is None:return False
+    at,seq=previous[:2];bt,bs=current[:2]
+    return (50<=bt-at<=300 and bs>seq and 0<=now-bt<=250
+            and 0<=now-at<=400 and at>=signal_at-250 and bt>=signal_at)
+
+
 def depth_dynamics(previous,current,sign,pace):
     """Changes at fixed prices in overlapping visible bands, not order attribution."""
     out=dict(label='unavailable',coverage='unknown')
