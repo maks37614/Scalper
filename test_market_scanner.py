@@ -21,6 +21,12 @@ class Tests(unittest.TestCase):
             self.assertEqual(s['direction'],'up' if sign==1 else 'down')
             self.assertEqual(s['scanner_route'],'shock_1s')
             self.assertEqual(s['signal_at'],N+200)
+    def test_boundary_jump(self):
+        t=Tape()
+        t.push(N,100,3000,1,1,N,'binance','XUSDT')
+        for i in range(3):t.push(N+1000+i*100,101,3000,1,2+i,N+1000+i*100,'binance','XUSDT')
+        s=t.push(N+2000,101,1000,1,5,N+2000,'binance','XUSDT')
+        self.assertEqual(s['scanner_route'],'shock_1s')
     def test_no_signal_on_stale_or_duplicate(self):
         t=Tape();t.push(N,100,3000,1,1,N,'binance','XUSDT')
         t.push(N+100,110,3000,1,1,N+100,'binance','XUSDT')

@@ -15,7 +15,7 @@ class Tests(unittest.TestCase):
             c.execute('CREATE TABLE diagnostics(key TEXT PRIMARY KEY,value TEXT)')
             c.execute('CREATE TABLE trades(closed INTEGER,reason TEXT,net REAL)')
             c.execute('INSERT INTO diagnostics VALUES (?,?)',('runtime',json.dumps(dict(at=N-100,can_trade=True,quote_ready=dict(binance=True)))))
-        self.sig.write_text(json.dumps(dict(bridge_at=N-50,bridge_status='ok',signals=[])))
+        self.sig.write_text(json.dumps(dict(bridge_at=N-50,bridge_status='ok',signals=[],source=dict(kind='independent_market_v1',binance_catalog=1,binance_subscribed=1))))
     def tearDown(self):self.tmp.cleanup()
     def test_healthy_without_signals(self):
         r=inspect(self.db,self.sig,N,True)
@@ -31,6 +31,9 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.db.read_bytes(),before)
     def test_missing(self):
         self.sig.unlink();self.assertFalse(inspect(self.db,self.sig,N)['healthy'])
+    def test_old_bridge_refused(self):
+        self.sig.write_text(json.dumps(dict(bridge_at=N-50,bridge_status='ok',signals=[])))
+        self.assertFalse(inspect(self.db,self.sig,N)['healthy'])
     def test_future(self):
         self.sig.write_text(json.dumps(dict(bridge_at=N+1,bridge_status='ok',signals=[])))
         self.assertFalse(inspect(self.db,self.sig,N)['healthy'])

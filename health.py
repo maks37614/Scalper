@@ -7,6 +7,7 @@ import time
 from contextlib import closing
 from pathlib import Path
 from recovery import state as recovery_state
+from signal_diagnostics import sanitize_source
 
 
 def age(at,now):
@@ -25,7 +26,11 @@ def inspect(db_path,signal_path,now=None,integrity=False):
         a=age(doc.get('bridge_at'),now)
         status=doc.get('bridge_status')
         allowed=('ok','starting','account_selection_required','account_disabled_or_missing','source_error')
-        checks['bridge']={'status':status if status in allowed else 'unknown','age_ms':a,'signals':len(doc['signals']),'ok':status=='ok' and a is not None and a<=3000}
+        source=sanitize_source(doc.get('source'))
+        independent=source.get('kind')=='independent_market_v1'
+        checks['bridge']={'status':status if status in allowed else 'unknown','age_ms':a,'signals':len(doc['signals']),'ok':independent and status=='ok' and a is not None and a<=3000 and any(source.get(e+'_subscribed',0)>0 for e in ('binance','bybit'))}
+        checks['scanner_coverage']=source
+        checks['scanner_coverage']['complete_subscriptions']=independent and all(source.get(e+'_catalog',0)>0 and source.get(e+'_subscribed',0)==source.get(e+'_catalog',0) for e in ('binance','bybit'))
     except (OSError,ValueError,TypeError):
         checks['bridge']={'ok':False,'status':'unavailable'}
     try:

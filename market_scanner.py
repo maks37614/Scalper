@@ -10,6 +10,8 @@ import urllib.request
 from urllib.parse import urlencode
 from collections import deque
 from pathlib import Path
+from signal_diagnostics import first_seen
+from websockets.exceptions import WebSocketException
 import websockets
 
 NOW=lambda:int(time.time()*1000)
@@ -129,6 +131,9 @@ class Tape:
         fifteen=[r for r in rows if r[0]>=end-15]
         prior=[r for r in rows if r[0]<end-15]
         five=self.window(recent);one=self.window([last])
+        # Include a price jump across the second boundary when adjacent data exists.
+        if len(rows)>1 and rows[-2][0]==end-2:
+            one['movePct']=100*(last[2]/rows[-2][2]-1) if abs(last[2]/rows[-2][2]-1)>abs(one['movePct'])/100 else one['movePct']
         # A large move does not fail simply because it is large.
         shock=abs(one['movePct'])>=.5 and one['usd']>=5000 and one['events']>=3 and abs(one['deltaPct'])>=20 and one['movePct']*one['deltaPct']>0
         normal=False;accel=None;long=None
@@ -157,20 +162,21 @@ class Tape:
         self.last_signal=now
         return result
 
-def publish(path,signals,status,meta):
-    now=NOW()
-    doc=dict(bridge_at=now,bridge_status=status,source=meta,signals=signals,first_seen={f"{s['exchange']}:{s['symbol']}:{s['direction']}:{s['signal_at']}":s['decision_at'] for s in signals})
+def publish(path,signals,status,meta,previous_seen=None):
+    now=NOW();seen=first_seen(signals,previous_seen or {},now)
+    doc=dict(bridge_at=now,bridge_status=status,source=meta,signals=signals,first_seen=seen)
     fd,name=tempfile.mkstemp(dir=path.parent,prefix='.scan-')
     try:
         with os.fdopen(fd,'w') as fh:json.dump(doc,fh,allow_nan=False,separators=(',',':'))
         os.chmod(name,0o644);os.replace(name,path)
     finally:
         if os.path.exists(name):os.unlink(name)
+    return seen
 
 class Scanner:
     def __init__(self):
         self.catalogs={};self.shards={};self.tapes={};self.candidates={}
-        self.detected=0;self.dropped=0;self.reconnects=0;self.catalog_errors=0
+        self.detected=0;self.stale_events=0;self.reconnects=0;self.catalog_errors=0
 
     def clear(self,exchange,symbols):
         for s in symbols:
@@ -180,7 +186,7 @@ class Scanner:
         scope=(exchange,index);allowed=set(symbols);delay=1
         while True:
             try:
-                async with websockets.connect(URLS[exchange],open_timeout=8,close_timeout=.5,max_queue=32,max_size=1024*1024,ping_interval=15,ping_timeout=10) as ws:
+                async with websockets.connect(URLS[exchange],open_timeout=8,close_timeout=.5,max_queue=8,max_size=1024*1024,ping_interval=15,ping_timeout=10) as ws:
                     topics=[s.lower()+'@aggTrade' if exchange=='binance' else 'publicTrade.'+s for s in symbols]
                     req=dict(method='SUBSCRIBE',params=topics,id=1) if exchange=='binance' else dict(op='subscribe',args=topics,req_id='1')
                     await ws.send(json.dumps(req))
@@ -198,7 +204,8 @@ class Scanner:
                         if not ack:continue
                         now=NOW()
                         for s,at,price,usd,sign,event in trade_rows(exchange,msg,allowed):
-                            if not 0<=now-at<=1500:continue
+                            if not 0<=now-at<=1500:
+                                self.stale_events+=1;continue
                             self.shards[scope]=(len(symbols),now)
                             key=(exchange,s)
                             tape=self.tapes.get(key)
@@ -210,7 +217,7 @@ class Scanner:
                         # Yield even while the websocket queue is continuously full.
                         await asyncio.sleep(0)
             except asyncio.CancelledError:raise
-            except (OSError,ValueError,TypeError,TimeoutError,websockets.exceptions.WebSocketException) as exc:
+            except (OSError,ValueError,TypeError,TimeoutError,WebSocketException) as exc:
                 self.reconnects+=1
                 print(json.dumps(dict(event='scanner_reconnect',exchange=exchange,shard=index,error=type(exc).__name__)),flush=True)
             finally:
@@ -230,7 +237,10 @@ class Scanner:
                         for i in range(0,len(symbols),SHARD):
                             tasks.append(asyncio.create_task(self.stream(exchange,symbols[i:i+SHARD],i//SHARD)))
                             await asyncio.sleep(.15)
-                    await asyncio.sleep(600)
+                    done,_=await asyncio.wait(tasks,timeout=600,return_when=asyncio.FIRST_COMPLETED)
+                    if done:
+                        for task in done:task.result()
+                        raise RuntimeError('market shard stopped')
                 except asyncio.CancelledError:raise
                 except (OSError,ValueError,TypeError,KeyError,TimeoutError) as exc:
                     self.catalog_errors+=1
@@ -245,7 +255,7 @@ class Scanner:
             if not 0<=now-s['decision_at']<=TTL:self.candidates.pop(k,None)
         ordered=sorted(self.candidates.values(),key=lambda s:(s['scanner_rank'],s['decision_at']),reverse=True)
         signals=ordered[:MAX_SIGNALS]
-        meta=dict(kind='independent_market_v1',detected=self.detected,overflow=max(0,len(ordered)-MAX_SIGNALS),reconnects=self.reconnects,catalog_errors=self.catalog_errors,exported=len(signals))
+        meta=dict(kind='independent_market_v1',detected=self.detected,overflow=max(0,len(ordered)-MAX_SIGNALS),reconnects=self.reconnects,catalog_errors=self.catalog_errors,stale_events=self.stale_events,exported=len(signals))
         for e in URLS:
             meta[e+'_catalog']=self.catalogs.get(e,0)
             meta[e+'_subscribed']=sum(n for (exchange,_),(n,at) in self.shards.items() if exchange==e and 0<=now-at<=15000)
@@ -258,13 +268,13 @@ async def main():
     path.parent.mkdir(parents=True,exist_ok=True)
     publish(path,[],'starting',dict(kind='independent_market_v1'))
     tasks=[asyncio.create_task(scanner.exchange(e)) for e in URLS]
-    last=0;previous=None
+    last=0;previous=None;seen={}
     try:
         while True:
             signals,status,meta=scanner.snapshot(NOW())
             signature=(status,tuple((s['exchange'],s['symbol'],s['signal_at']) for s in signals))
             if signature!=previous or time.monotonic()-last>=.8:
-                publish(path,signals,status,meta);previous=signature;last=time.monotonic()
+                seen=publish(path,signals,status,meta,seen);previous=signature;last=time.monotonic()
             await asyncio.sleep(.1)
             for task in tasks:
                 if task.done():task.result();raise RuntimeError('exchange task stopped')
