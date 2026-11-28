@@ -3,6 +3,7 @@ import html
 import math
 import re
 from urllib.parse import urlencode
+from exit_quality import compare
 
 ID=re.compile(r'(binance|bybit):[A-Z0-9]{1,32}USDT:(up|down):[0-9]{1,13}\Z')
 
@@ -29,9 +30,8 @@ def net_series(data,hold):
     return [(t,None if fill is None else (sign*(fill-entry)-fee*(fill+entry))*qty) for t,_,_,fill in samples(data) if t<=hold]
 
 def exit_quality(best,net):
-    if not num(best) or not num(net):return None,None
-    gap=max(0.,best-net)
-    return gap,100*net/best if best>0 and 0<=net<=best else None
+    result=compare(best,net)
+    return result['gap'],result['ratio']
 
 def chart(series,levels=(),markers=(),hold=None,unit=''):
     values=[v for _,points,_ in series for _,v in points if v is not None]+[v for _,v,_ in levels]+[v for _,v,_,_ in markers]

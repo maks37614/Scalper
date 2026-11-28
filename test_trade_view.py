@@ -11,7 +11,7 @@ class Tests(unittest.TestCase):
         self.assertAlmostEqual(points[0][1],5.7564)
     def test_unknown_hold(self):self.assertEqual(net_series(D,None),[])
     def test_quality(self):
-        self.assertEqual(exit_quality(4,1),(3,25));self.assertEqual(exit_quality(4,-1),(5,None));self.assertEqual(exit_quality(None,1),(None,None))
+        self.assertEqual(exit_quality(4,1),(3,25));self.assertEqual(exit_quality(4,-1),(5,-25));self.assertEqual(exit_quality(None,1),(None,None))
     def test_invalid_order(self):
         with self.assertRaises(ValueError):samples(dict(D,frames=D['frames'][::-1]))
     def test_chart_gap_and_escape(self):
