@@ -275,20 +275,20 @@ async def session(s,ledger,pool=None):
             current,status,_=read_signals(NOW())
             now=NOW()
             if status!='ok' or not any(signal_shape(x) and ident(x)==ident(s) and x==s for x in current):
-                ledger.record(s,'signal_withdrawn',assess(s,q,now,SLIP));return
+                ledger.record(s,'signal_withdrawn',assess(s,q,now,SLIP,book=book));return
             if not ledger.can_trade(now):
-                ledger.record(s,'risk_or_position_block',assess(s,q,now,SLIP));return
+                ledger.record(s,'risk_or_position_block',assess(s,q,now,SLIP,book=book));return
             p,rejection=plan_checked(s,q,ledger.equity(),now,ledger.remaining_risk(now),STRATEGY,book)
             if not p:
-                ledger.record(s,rejection,assess(s,q,now,SLIP));log('rejected_quote',symbol=symbol,reason=rejection,route=route);return
+                ledger.record(s,rejection,assess(s,q,now,SLIP,book=book));log('rejected_quote',symbol=symbol,reason=rejection,route=route);return
             admission_now=NOW()
             if not eligible(s,admission_now):
-                ledger.record(s,'signal_expired',assess(s,q,admission_now,SLIP,p));return
+                ledger.record(s,'signal_expired',assess(s,q,admission_now,SLIP,p,book=book));return
             if not fresh(q[0],admission_now,1000):
-                ledger.record(s,'quote_stale',assess(s,q,admission_now,SLIP,p));return
+                ledger.record(s,'quote_stale',assess(s,q,admission_now,SLIP,p,book=book));return
             now=admission_now;p['opened_at']=now
             p['flow_exit_enabled']=FLOW_EXIT and STRATEGY=='adaptive'
-            ledger.open(s,p,route,q[0],assess(s,q,now,SLIP,p),SHADOW);opened=True;opened_monotonic=time.monotonic()
+            ledger.open(s,p,route,q[0],assess(s,q,now,SLIP,p,book=book),SHADOW);opened=True;opened_monotonic=time.monotonic()
             if SHADOW:shadow=Shadow(p)
             if RISK_SHADOW:
                 risk_shadow=RiskShadow(s,q,book,FEE,SLIP)

@@ -2,6 +2,7 @@
 import math
 from impulse_entry import assess_flow
 from impulse_context import at_entry
+from entry_book_context import evaluate as book_context
 
 def positive(x):
     try:
@@ -9,7 +10,7 @@ def positive(x):
     except OverflowError:
         return False
 
-def assess(signal, quote, now, slip=.0005, position=None):
+def assess(signal, quote, now, slip=.0005, position=None, book=None):
     if not isinstance(signal,dict) or signal.get('direction') not in ('up','down') or not positive(signal.get('price')):
         return None
     if not isinstance(quote,(tuple,list)) or len(quote)!=6:
@@ -32,7 +33,8 @@ def assess(signal, quote, now, slip=.0005, position=None):
         return None
     age=now-signal['decision_at']
     impulse=assess_flow(signal,mid_move)
-    return dict(impulse=impulse,impulse_context=at_entry(signal,now,mid_move),scanner_route=signal.get('scanner_route','legacy'),decision_age_ms=age,activity_age_ms=now-signal['signal_at'],quote_age_ms=now-at,
+    ctx=at_entry(signal,now,mid_move)
+    return dict(impulse=impulse,impulse_context=ctx,book_context=book_context(signal,quote,now,book,ctx),scanner_route=signal.get('scanner_route','legacy'),decision_age_ms=age,activity_age_ms=now-signal['signal_at'],quote_age_ms=now-at,
                 hunter_delay_ms=signal['decision_at']-signal['signal_at'],
                 signed_entry_bps=signed,mid_move_bps=mid_move,spread_bps=spread,
                 execution_cost_bps=signed-mid_move,

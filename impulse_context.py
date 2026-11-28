@@ -28,7 +28,7 @@ def context(rows,at,price,direction):
     elif old_move>=.08 and move<=old_move*.5 and delta<=old_delta-15 and pace<.8:label='weakening'
     elif old_move>=.08 and abs(move)<=.02 and delta>=40 and pace>=1:label='stall_candidate'
     elif move>=.08 and delta>=25 and pace>=1:label='continuing'
-    return dict(result,label=label,pace_ratio=pace,delta_recent=delta,delta_prior=old_delta,
+    return dict(result,label=label,pace_ratio=pace,recent_usd=usd,delta_recent=delta,delta_prior=old_delta,
                 move_recent_pct=move,move_prior_pct=old_move,excursion_pct=excursion,
                 retreat_pct=retreat,retreat_fraction=fraction)
 
@@ -39,7 +39,7 @@ def at_entry(signal,now,mid_move_bps):
     at=raw.get('at')
     if type(at) is not int or not signal['signal_at']<=at<=signal['decision_at']<=now or now-at>2500:return None
     out=dict(version=1,label=raw['label'],at=at,coverage=raw.get('coverage'),quote_drift_bps=mid_move_bps)
-    for key in ('pace_ratio','delta_recent','delta_prior','move_recent_pct','move_prior_pct','excursion_pct','retreat_pct','retreat_fraction'):
+    for key in ('pace_ratio','recent_usd','delta_recent','delta_prior','move_recent_pct','move_prior_pct','excursion_pct','retreat_pct','retreat_fraction'):
         v=raw.get(key)
         if type(v) in (int,float) and math.isfinite(v):out[key]=v
     return out
