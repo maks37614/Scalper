@@ -7,6 +7,7 @@ from trade_flow import Flow, collect, should_exit
 from depth_book import DepthBook
 from liquidity import LiquidityAudit
 from market_audit import Vacuum, ImpulseAudit
+from entry_audit import assess
 
 NOW=lambda:int(time.time()*1000)
 SIGNALS=Path(os.getenv('SIGNALS_FILE','/signals/signals.json'))
@@ -118,6 +119,8 @@ class Ledger:
             self.db.execute('CREATE TABLE IF NOT EXISTS execution_metrics(id TEXT PRIMARY KEY, route TEXT NOT NULL, decision_age_ms INTEGER NOT NULL, quote_age_ms INTEGER NOT NULL, best_bps REAL, worst_bps REAL, hold_ms INTEGER)')
             self.db.execute('CREATE TABLE IF NOT EXISTS flow_metrics(id TEXT PRIMARY KEY, evidence TEXT NOT NULL)')
             self.db.execute('CREATE TABLE IF NOT EXISTS depth_metrics(id TEXT PRIMARY KEY, evidence TEXT NOT NULL)')
+            self.db.execute('CREATE TABLE IF NOT EXISTS entry_metrics(id TEXT PRIMARY KEY, at INTEGER NOT NULL, evidence TEXT NOT NULL)')
+            self.db.execute('CREATE INDEX IF NOT EXISTS entry_metrics_at_idx ON entry_metrics(at)')
             now=NOW()
             # Repair legacy interrupted transactions and keep the outcome consistent with the trade.
             for key,raw,reason,closed in self.db.execute("SELECT id,signal,reason,closed FROM trades WHERE closed IS NULL OR id NOT IN (SELECT id FROM outcomes) OR reason != (SELECT outcome FROM outcomes WHERE outcomes.id=trades.id)").fetchall():
@@ -147,10 +150,16 @@ class Ledger:
         return None
     def _record(self,s,outcome,at):
         self.db.execute('INSERT OR REPLACE INTO outcomes VALUES (?,?,?,?,?)',(ident(s),at,s['symbol'],s['exchange'],outcome))
-    def record(self,s,outcome):
+    def _entry_metrics(self,s,evidence):
+        if evidence is not None:
+            self.db.execute('INSERT OR REPLACE INTO entry_metrics VALUES (?,?,?)',(ident(s),NOW(),json.dumps(evidence,allow_nan=False)))
+    def record(self,s,outcome,evidence=None):
         with self.db:
             self._record(s,outcome,NOW())
-            self.db.execute('DELETE FROM outcomes WHERE at<?',(NOW()-7*86400000,))
+            self._entry_metrics(s,evidence)
+            cutoff=NOW()-7*86400000
+            self.db.execute('DELETE FROM outcomes WHERE at<?',(cutoff,))
+            self.db.execute('DELETE FROM entry_metrics WHERE at<? AND id NOT IN (SELECT id FROM trades)',(cutoff,))
     def diagnostics(self,**data):
         with self.db:
             self.db.execute('INSERT OR REPLACE INTO diagnostics VALUES (?,?)',('runtime',json.dumps(data,allow_nan=False)))
@@ -164,10 +173,11 @@ class Ledger:
             return self.db.execute('INSERT OR IGNORE INTO attempts VALUES (?,?)',(ident(s),now)).rowcount==1
     def equity(self): return INITIAL+self.db.execute('SELECT coalesce(sum(net),0) FROM trades').fetchone()[0]
     def can_trade(self,now): return self.block_reason(now) is None
-    def open(self,s,p,route='unknown',quote_at=None):
+    def open(self,s,p,route='unknown',quote_at=None,evidence=None):
         with self.db:
             self.db.execute('INSERT INTO trades(id,signal,opened,position) VALUES(?,?,?,?)',(ident(s),json.dumps(s,allow_nan=False),p['opened_at'],json.dumps(p,allow_nan=False)))
             self._record(s,'entry',p['opened_at'])
+            self._entry_metrics(s,evidence)
             self.db.execute('INSERT INTO execution_metrics(id,route,decision_age_ms,quote_age_ms) VALUES(?,?,?,?)',(ident(s),route,p['opened_at']-s['decision_at'],p['opened_at']-quote_at if quote_at is not None else -1))
     def close(self,s,reason,price=None,net=None,metrics=None,flow=None,depth=None):
         if reason.startswith('unresolved'):
@@ -218,15 +228,16 @@ async def session(s,ledger,pool=None):
             current,status,_=read_signals(NOW())
             now=NOW()
             if status!='ok' or not any(signal_shape(x) and ident(x)==ident(s) and x==s for x in current):
-                ledger.record(s,'signal_withdrawn');return
+                ledger.record(s,'signal_withdrawn',assess(s,q,now,SLIP));return
             if not ledger.can_trade(now):
-                ledger.record(s,'risk_or_position_block');return
+                ledger.record(s,'risk_or_position_block',assess(s,q,now,SLIP));return
             p,rejection=plan_checked(s,q,ledger.equity(),now,ledger.remaining_risk(now),STRATEGY,book)
             if not p:
-                ledger.record(s,rejection);log('rejected_quote',symbol=symbol,reason=rejection,route=route);return
+                ledger.record(s,rejection,assess(s,q,now,SLIP));log('rejected_quote',symbol=symbol,reason=rejection,route=route);return
             if not eligible(s,NOW()):
-                ledger.record(s,'signal_expired');return
-            ledger.open(s,p,route,q[0]);opened=True;opened_monotonic=time.monotonic()
+                ledger.record(s,'signal_expired',assess(s,q,NOW(),SLIP,p));return
+            p['flow_exit_enabled']=FLOW_EXIT and STRATEGY=='adaptive'
+            ledger.open(s,p,route,q[0],assess(s,q,now,SLIP,p));opened=True;opened_monotonic=time.monotonic()
             best=worst=p['sign']*((q[1] if p['sign']==1 else q[2])/p['entry']-1)*10000
             exit_state['peak']=q[1] if p['sign']==1 else q[2]
             impulse=ImpulseAudit(p);depth_evidence={'impulse':impulse.summary()}

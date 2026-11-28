@@ -1,0 +1,38 @@
+"""Paper entry diagnostics. No predictive score or change to trading gates."""
+import math
+
+def positive(x):
+    try:
+        return type(x) in (int,float) and math.isfinite(x) and x>0
+    except OverflowError:
+        return False
+
+def assess(signal, quote, now, slip=.0005, position=None):
+    if not isinstance(signal,dict) or signal.get('direction') not in ('up','down') or not positive(signal.get('price')):
+        return None
+    if not isinstance(quote,(tuple,list)) or len(quote)!=6:
+        return None
+    at,bid,ask,bqty,aqty,_=quote
+    if not all(positive(x) for x in (bid,ask,bqty,aqty)) or ask<=bid:
+        return None
+    if any(type(x) is not int for x in (now,at,signal.get('decision_at'),signal.get('signal_at'))):
+        return None
+    sign=1 if signal['direction']=='up' else -1
+    mid=(bid+ask)/2
+    price=(ask if sign==1 else bid)*(1+sign*slip)
+    if position is not None:
+        price=position['entry']
+    ref=signal['price']
+    signed=sign*(price/ref-1)*10000
+    mid_move=sign*(mid/ref-1)*10000
+    spread=(ask-bid)/mid*10000
+    if not all(math.isfinite(x) for x in (signed,mid_move,spread,price)):
+        return None
+    age=now-signal['decision_at']
+    return dict(decision_age_ms=age,activity_age_ms=now-signal['signal_at'],quote_age_ms=now-at,
+                hunter_delay_ms=signal['decision_at']-signal['signal_at'],
+                signed_entry_bps=signed,mid_move_bps=mid_move,spread_bps=spread,
+                execution_cost_bps=signed-mid_move,
+                age_band='0-249' if age<250 else '250-499' if age<500 else '500-749' if age<750 else '750+',
+                drift_band='adverse' if mid_move < -3 else 'extended' if mid_move > 3 else 'near_reference',
+                price_source='modeled_fill' if position is not None else 'bbo_estimate')

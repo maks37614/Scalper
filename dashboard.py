@@ -51,6 +51,31 @@ def read_stats():
             depths={r['id']:json.loads(r['evidence']) for r in conn.execute('SELECT * FROM depth_metrics WHERE id IN (SELECT id FROM trades ORDER BY opened DESC LIMIT 50)')}
             for row in rows:row['depth']=depths.get(row['id'],{})
         except sqlite3.OperationalError:pass
+        stats['entry_groups']=[];stats['entry_rejections']=[]
+        try:
+            entries={r['id']:json.loads(r['evidence']) for r in conn.execute('SELECT * FROM entry_metrics WHERE id IN (SELECT id FROM trades ORDER BY opened DESC LIMIT 50)')}
+            for row in rows:row['entry_audit']=entries.get(row['id'],{})
+            stats['entry_groups']=[dict(r) for r in conn.execute("""
+                SELECT json_extract(e.evidence,'$.age_band') AS age_band,
+                       coalesce(json_extract(t.position,'$.strategy'),'fixed') AS strategy,
+                       coalesce(json_extract(t.position,'$.fill_model'),'bbo') AS fill_model,
+                       coalesce(json_extract(t.position,'$.flow_exit_enabled'),'legacy') AS flow_exit,
+                       count(*) AS n, sum(t.net IS NOT NULL) AS resolved,
+                       avg(t.net) AS mean_net, sum(t.net>0) AS wins,
+                       avg(json_extract(e.evidence,'$.signed_entry_bps')) AS drift
+                FROM entry_metrics e JOIN trades t ON t.id=e.id
+                WHERE e.at>=? GROUP BY strategy,fill_model,flow_exit,age_band
+                ORDER BY strategy,fill_model,flow_exit,age_band
+            """,(int(time.time()*1000)-7*86400000,))]
+            stats['entry_rejections']=[dict(r) for r in conn.execute("""
+                SELECT o.outcome,count(*) AS n,
+                       avg(json_extract(e.evidence,'$.decision_age_ms')) AS age,
+                       avg(json_extract(e.evidence,'$.mid_move_bps')) AS drift
+                FROM entry_metrics e JOIN outcomes o ON o.id=e.id
+                WHERE e.at>=? AND NOT EXISTS (SELECT 1 FROM trades t WHERE t.id=e.id)
+                GROUP BY o.outcome ORDER BY n DESC
+            """,(int(time.time()*1000)-7*86400000,))]
+        except sqlite3.OperationalError:pass
         try:
             runtime=conn.execute("SELECT value FROM diagnostics WHERE key='runtime'").fetchone()
             stats['runtime']=json.loads(runtime[0]) if runtime else {}
@@ -84,16 +109,22 @@ def render():
         for trade in trades:
             signal = json.loads(trade['signal'])
             p = json.loads(trade['position'])
-            execution=trade.get('execution',{});flow=trade.get('flow',{});depth=trade.get('depth',{});entry_fill=p.get('entry_fill') or {};exit_fill=depth.get('exit_fill') or {};liquidity=depth.get('liquidity',{});counts=liquidity.get('counts',{});vacuum=depth.get('vacuum',{});impulse=depth.get('impulse',{});candidate=impulse.get('candidate') or {}
+            execution=trade.get('execution',{});flow=trade.get('flow',{});depth=trade.get('depth',{});entry_fill=p.get('entry_fill') or {};exit_fill=depth.get('exit_fill') or {};liquidity=depth.get('liquidity',{});counts=liquidity.get('counts',{});vacuum=depth.get('vacuum',{});impulse=depth.get('impulse',{});candidate=impulse.get('candidate') or {};entry_audit=trade.get('entry_audit',{})
             values = [timestamp(trade['opened']),signal.get('exchange',''),signal.get('symbol',''),
                       'LONG' if signal.get('direction')=='up' else 'SHORT',
                       number(p.get('entry'),8),number(p.get('stop'),8),number(p.get('target'),8),
-                      number(trade['exit'],8),p.get('strategy','fixed'),trade['reason'] or 'open',number(trade['net']),execution.get('route','—'),execution.get('decision_age_ms','—'),number(execution.get('best_bps')),number(execution.get('worst_bps')),execution.get('hold_ms') if execution.get('hold_ms') is not None else '—',flow.get('status','—'),number(flow.get('recent_delta_pct')),number(flow.get('recent_usd')),number(flow.get('pace_ratio')),p.get('fill_model','bbo'),number(entry_fill.get('impact_bps')),number(exit_fill.get('impact_bps')),entry_fill.get('levels','—'),exit_fill.get('levels','—'),number(liquidity.get('largest_usd')),counts.get('depletion','—'),counts.get('refill','—'),counts.get('absorption_candidate','—'),vacuum.get('opposing',{}).get('events','—'),vacuum.get('support',{}).get('events','—'),candidate.get('kind','Немає ознаки' if impulse else '—'),('Так' if candidate['opposing_flow'] else 'Ні') if candidate else '—']
+                      number(trade['exit'],8),p.get('strategy','fixed'),trade['reason'] or 'open',number(trade['net']),execution.get('route','—'),execution.get('decision_age_ms','—'),number(execution.get('best_bps')),number(execution.get('worst_bps')),execution.get('hold_ms') if execution.get('hold_ms') is not None else '—',flow.get('status','—'),number(flow.get('recent_delta_pct')),number(flow.get('recent_usd')),number(flow.get('pace_ratio')),p.get('fill_model','bbo'),number(entry_fill.get('impact_bps')),number(exit_fill.get('impact_bps')),entry_fill.get('levels','—'),exit_fill.get('levels','—'),number(liquidity.get('largest_usd')),counts.get('depletion','—'),counts.get('refill','—'),counts.get('absorption_candidate','—'),vacuum.get('opposing',{}).get('events','—'),vacuum.get('support',{}).get('events','—'),candidate.get('kind','Немає ознаки' if impulse else '—'),('Так' if candidate['opposing_flow'] else 'Ні') if candidate else '—',number(entry_audit.get('signed_entry_bps')),number(entry_audit.get('mid_move_bps')),number(entry_audit.get('execution_cost_bps')),entry_audit.get('hunter_delay_ms','—')]
             rows.append('<tr>'+''.join(f'<td>{esc(v)}</td>' for v in values)+'</tr>')
-        table = '<div class="scroll"><table><thead><tr>' + ''.join(f'<th>{h}</th>' for h in ('Час UTC','Біржа','Монета','Сторона','Вхід','SL','TP','Вихід','Стратегія','Причина','PnL USDT','WS','Вхід мс','MFE bps','MAE bps','Утримання мс','Потік','Delta 2с %','Обсяг 2с USDT','Темп 2с/2с','Модель','Вхід impact bps','Вихід impact bps','Рівнів вхід','Рівнів вихід','Макс. щільність USDT','Зменшення','Відновлення','Можл. поглинання','Вакуум проти руху','Вакуум підтримки','Ознака невдалого імпульсу','Протилежна Delta')) + '</tr></thead><tbody>' + (''.join(rows) or '<tr><td colspan="33">Угод ще немає.</td></tr>') + '</tbody></table></div>'
+        table = '<div class="scroll"><table><thead><tr>' + ''.join(f'<th>{h}</th>' for h in ('Час UTC','Біржа','Монета','Сторона','Вхід','SL','TP','Вихід','Стратегія','Причина','PnL USDT','WS','Вхід мс','MFE bps','MAE bps','Утримання мс','Потік','Delta 2с %','Обсяг 2с USDT','Темп 2с/2с','Модель','Вхід impact bps','Вихід impact bps','Рівнів вхід','Рівнів вихід','Макс. щільність USDT','Зменшення','Відновлення','Можл. поглинання','Вакуум проти руху','Вакуум підтримки','Ознака невдалого імпульсу','Протилежна Delta','Відхилення входу bps','Рух mid bps','Витрати входу bps','Hunter мс')) + '</tr></thead><tbody>' + (''.join(rows) or '<tr><td colspan="37">Угод ще немає.</td></tr>') + '</tbody></table></div>'
         table += '<h2>Результати спроб (7 днів)</h2><p>'+esc(' · '.join(str(x['outcome'])+': '+str(x['n']) for x in s['outcomes']) or 'Спроб ще немає.')+'</p>'
         table += '<h2>Спостережені сигнали (7 днів)</h2><p>'+esc(' · '.join(str(x['reason'])+': '+str(x['n']) for x in s['observations']) or 'Нових сигналів ще немає.')+'</p>'
         table += '<h2>Результати окремо за режимами</h2><p>'+esc(' · '.join(str(x['mode'])+': '+str(x['resolved'])+'/'+str(x['n'])+' угод з відомим PnL, '+number(x['net'])+' USDT' for x in s['strategies']) or 'Угод ще немає.')+'</p>'
+        def audit_table(headers, data):
+            return '<div class="scroll"><table><thead><tr>'+''.join('<th>'+esc(h)+'</th>' for h in headers)+'</tr></thead><tbody>'+(''.join('<tr>'+''.join('<td>'+esc(v)+'</td>' for v in row)+'</tr>' for row in data) or '<tr><td colspan="'+str(len(headers))+'">Даних ще немає.</td></tr>')+'</tbody></table></div>'
+        table += '<h2>Якість входу за 7 днів</h2><p>Лише спостережені демоугоди; групи не є контрольованим A/B тестом. Невизначені виходи не враховуються в середньому PnL.</p>'
+        table += audit_table(('Стратегія','Модель','Вихід за потоком','Вік рішення мс','Угоди','Відомий PnL','Сер. PnL USDT','Win rate %','Сер. відхилення bps'),[(r['strategy'],r['fill_model'],r['flow_exit'],r['age_band'],r['n'],r['resolved'],number(r['mean_net']),number(100*r['wins']/r['resolved']) if r['resolved'] else '—',number(r['drift'])) for r in s['entry_groups']])
+        table += '<h2>Відхилені входи з отриманою ціною (7 днів)</h2>'
+        table += audit_table(('Причина','Кількість','Сер. вік мс','Сер. рух mid bps'),[(r['outcome'],r['n'],number(r['age']),number(r['drift'])) for r in s['entry_rejections']])
         status = 200
     except (sqlite3.Error, ValueError, KeyError, TypeError, OverflowError, OSError):
         notice = 'База угод поки недоступна. Перевірте запуск торгового контейнера.'
