@@ -22,3 +22,4 @@
 !polling.py
 !bridge.py
 !test_*.py
+!impulse_entry.py

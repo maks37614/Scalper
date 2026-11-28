@@ -3,6 +3,7 @@ import json, os, sys, time, tempfile, re, math
 from pathlib import Path
 from strategy import volatility
 from signal_diagnostics import first_seen, valid_time
+from impulse_entry import extract_flow
 
 def extract(raw, owner=''):
     if not isinstance(raw, dict): raise ValueError('invalid Hunter store')
@@ -36,6 +37,8 @@ def inspect_history(history):
         row=dict(exchange=e['exchange'],symbol=symbol,direction=e['direction'],signal_at=at,decision_at=decision,price=price)
         v=volatility(a.get('shortVolatility'))
         if v is not None:row['volatility']=v
+        flow=extract_flow(a)
+        if flow is not None:row['flow_windows']=flow
         result.append(row)
     return result,dict(history_total=len(history),exported=len(result),excluded=excluded,latest_event_at=latest)
 
