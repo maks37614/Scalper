@@ -432,6 +432,9 @@ def render_trade(trade_id):
             matched=((entry_evidence.get('quality') or {}).get('entry') or {}).get('trade_match') or {}
             if matched:
                 details.extend([('Зіставлення стрічки',matched.get('label','—')),('Покриття стрічки',matched.get('coverage','—')),('Угоди за зіставленими цінами USDT',money(matched.get('trade_usd'))),('Зменшення, сумісне з угодами USDT',money(matched.get('trade_consistent_reduction_usd'))),('Непояснене зменшення USDT',money(matched.get('unexplained_reduction_usd'))),('Ознака поповнення USDT',money(matched.get('refill_proxy_usd')))])
+                candidate=matched.get('candidate') or {}
+                if candidate:
+                    details.extend([('Ціна можливої абсорбції',number(candidate.get('price'),10)),('Видима щільність до USDT',money(candidate.get('before_usd'))),('Видима щільність після USDT',money(candidate.get('after_usd'))),('Агресивні угоди на ціні USDT',money(candidate.get('trade_usd')))])
         if p.get('reverse_net_levels'):
             trigger=depth_data.get('net_trigger') or {}
             details.extend([('Ціль чистого PnL %','+0,30'),('Стоп чистого PnL %','−0,30'),('SL / TP','Орієнтовні котирування; рішення за чистим PnL'),('PnL на момент сигналу виходу %',number(trigger.get('net_pct'),4)),('Джерело оцінки виходу',trigger.get('source','—'))])

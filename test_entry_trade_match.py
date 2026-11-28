@@ -39,6 +39,26 @@ class Tests(unittest.TestCase):
         a=snap(1,1,N,300);b=snap(1,2,N+100,100)
         b=(*b[:3],b[3][1:],b[4])
         self.assertEqual(match(a,b,1,rows(1,25000),N,N+100)['trade_usd'],0)
+    def test_addition_without_trade_is_not_refill(self):
+        a=snap(1,1,N,100);b=snap(1,2,N+100,300)
+        r=match(a,b,1,rows(-1,25000),N,N+100)
+        self.assertEqual(r['refill_proxy_usd'],0)
+        self.assertEqual(r['label'],'observed_mixed')
+    def test_gate_integration_both_sides(self):
+        from depth_book import DepthBook
+        from impulse_quality import assess,entry_gate
+        from test_impulse_quality import sample
+        for sign in (1,-1):
+            s,r,m=sample(sign);s['quality']=assess(s,r,m,N,s['price'])[0];s['price']=100.
+            s['quality']['windows']['500'].update(usd=50000,delta=100)
+            s['quality']['windows']['1000'].update(usd=100000,delta=100)
+            previous=snap(sign,1,N,200);current=snap(sign,2,N+100,200)
+            b=DepthBook('binance','TESTUSDT')
+            q=b.update(dict(e='depthUpdate',s='TESTUSDT',E=N+100,T=N+100,u=2,b=[[str(p),str(v)] for p,v in current[4]],a=[[str(p),str(v)] for p,v in current[3]]))
+            p=dict(entry=(q[2] if sign==1 else q[1])*(1+sign*.0005),qty=2,sign=sign)
+            reason,e=entry_gate(s,q,N+100,p,.0006,.0005,b,previous_depth=previous,tape_rows=rows(sign,40000),previous_transaction_at=N)
+            self.assertEqual(reason,'quality_absorption_candidate',e)
+            self.assertIsNone(entry_gate(s,q,N+100,p,.0006,.0005,b,previous_depth=previous)[0])
     def test_buffer_and_identity(self):
         t=CandidateTape(S)
         for i in range(140):t.push(N+i,i,100.,100.,1)

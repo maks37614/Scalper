@@ -79,7 +79,7 @@ def match(previous,current,sign,rows,start,end):
         levels.append(dict(price=p,before_usd=a,after_usd=b,trade_usd=t,
                            trade_consistent_reduction_usd=min(t,removed),
                            unexplained_reduction_usd=max(0.,removed-t),
-                           refill_proxy_usd=max(0.,t+b-a)))
+                           refill_proxy_usd=max(0.,t+b-a) if t>0 and a>0 else 0.))
     if not levels:return out
     totals={k:math.fsum(r[k] for r in levels) for k in ('trade_usd','trade_consistent_reduction_usd','unexplained_reduction_usd','refill_proxy_usd')}
     candidates=[r for r in levels if r['before_usd']>=10000 and r['trade_usd']>=max(20000,1.5*r['before_usd'])
