@@ -15,6 +15,7 @@ from quote_entry import acquire, close_socket
 from recovery import init as init_recovery, state as recovery_state
 from risk_shadow import RiskShadow
 from polling import SnapshotCache, IdleGate
+from position_audit import PositionAudit
 
 NOW=lambda:int(time.time()*1000)
 SIGNALS=Path(os.getenv('SIGNALS_FILE','/signals/signals.json'))
@@ -252,7 +253,7 @@ def log(event,**kwargs): print(json.dumps(dict(event=event,at=NOW(),**kwargs),al
 async def session(s,ledger,pool=None):
     p=None; opened=False; finalized=False; ws=None; best=worst=None; opened_monotonic=None; latched=None; depth_deadline=None; exit_state={}; flow=None; flow_task=None; flow_evidence=None
     started=time.monotonic(); exchange=s['exchange']; symbol=s['symbol']
-    route='cold';book=DepthBook(exchange,symbol) if DEPTH else None;depth_evidence=None;liquidity=None;impulse=None;opposing=None;support=None;shadow=None;risk_shadow=None;capture=None;capture_end='observation_end'
+    route='cold';book=DepthBook(exchange,symbol) if DEPTH else None;depth_evidence=None;liquidity=None;impulse=None;opposing=None;support=None;shadow=None;risk_shadow=None;capture=None;position_audit=None;capture_end='observation_end'
     def quote_from(msg):return book.update(msg) if book is not None else parse_quote(exchange,symbol,msg)
     try:
         remaining=(s['decision_at']+1000-NOW())/1000
@@ -279,8 +280,12 @@ async def session(s,ledger,pool=None):
             p,rejection=plan_checked(s,q,ledger.equity(),now,ledger.remaining_risk(now),STRATEGY,book)
             if not p:
                 ledger.record(s,rejection,assess(s,q,now,SLIP));log('rejected_quote',symbol=symbol,reason=rejection,route=route);return
-            if not eligible(s,NOW()):
-                ledger.record(s,'signal_expired',assess(s,q,NOW(),SLIP,p));return
+            admission_now=NOW()
+            if not eligible(s,admission_now):
+                ledger.record(s,'signal_expired',assess(s,q,admission_now,SLIP,p));return
+            if not fresh(q[0],admission_now,1000):
+                ledger.record(s,'quote_stale',assess(s,q,admission_now,SLIP,p));return
+            now=admission_now;p['opened_at']=now
             p['flow_exit_enabled']=FLOW_EXIT and STRATEGY=='adaptive'
             ledger.open(s,p,route,q[0],assess(s,q,now,SLIP,p),SHADOW);opened=True;opened_monotonic=time.monotonic()
             if SHADOW:shadow=Shadow(p)
@@ -290,7 +295,9 @@ async def session(s,ledger,pool=None):
             if REPLAY:capture=Capture(p,FEE,SLIP)
             best=worst=p['sign']*((q[1] if p['sign']==1 else q[2])/p['entry']-1)*10000
             exit_state['peak']=q[1] if p['sign']==1 else q[2]
-            impulse=ImpulseAudit(p);depth_evidence={'impulse':impulse.summary()}
+            impulse=ImpulseAudit(p);position_audit=PositionAudit(p,FEE,SLIP)
+            position_audit.observe(q,0,book)
+            depth_evidence={'impulse':impulse.summary(),'position_audit':position_audit.summary()}
             impulse.update(q[1] if p['sign']==1 else q[2],time.monotonic(),0)
             if book is not None:
                 depth_evidence.update(entry=book.evidence(p['sign']),entry_fill=p['entry_fill'])
@@ -305,10 +312,14 @@ async def session(s,ledger,pool=None):
         last=q; last_monotonic=time.monotonic()
         gap=4.5 if exchange=='bybit' else 3.
         while True:
-            remain=min(gap-(time.monotonic()-last_monotonic),MAX_HOLD/1000+gap-(time.monotonic()-opened_monotonic))
-            if not finalized and depth_deadline is not None:remain=min(remain,depth_deadline-time.monotonic())
+            deadline=min(last_monotonic+gap,opened_monotonic+MAX_HOLD/1000+gap)
+            if not finalized and depth_deadline is not None:deadline=min(deadline,depth_deadline)
+            remain=deadline-time.monotonic()
             if remain<=0:raise TimeoutError('quote gap or exit deadline')
-            q=quote_from(json.loads(await asyncio.wait_for(ws.recv(),timeout=remain)))
+            raw=await asyncio.wait_for(ws.recv(),timeout=remain)
+            if time.monotonic()>=deadline:raise TimeoutError('late quote')
+            q=quote_from(json.loads(raw))
+            if time.monotonic()>=deadline:raise TimeoutError('late decoded quote')
             now=NOW()
             if not q or not fresh(q[0],now,1000):continue
             if q[5]<last[5] or q[0]<last[0]:raise RuntimeError('book reset')
@@ -324,6 +335,8 @@ async def session(s,ledger,pool=None):
             if finalized:
                 if not ((shadow and shadow.pending()) or (risk_shadow and risk_shadow.pending())):return
                 continue
+            position_audit.observe(q,elapsed,book)
+            depth_evidence['position_audit']=position_audit.summary()
             mark=p['sign']*((q[1] if p['sign']==1 else q[2])/p['entry']-1)*10000
             best=max(best,mark);worst=min(worst,mark)
             quote=q[1] if p['sign']==1 else q[2]

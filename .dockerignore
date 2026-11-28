@@ -23,3 +23,4 @@
 !bridge.py
 !test_*.py
 !impulse_entry.py
+!position_audit.py
