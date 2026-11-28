@@ -15,7 +15,11 @@ def age(at,now):
 
 
 def inspect(db_path,signal_path,now=None,integrity=False):
-    now=int(time.time()*1000) if now is None else now
+    # Read timestamps against a clock sampled after each concurrent read.
+    # Explicit now remains fixed for deterministic/offline inspection.
+    fixed_now=now
+    def clock():return int(time.time()*1000) if fixed_now is None else fixed_now
+    now=clock()
     result={'at':now,'checks':{},'warnings':[]}
     checks=result['checks'];warnings=result['warnings']
     try:
@@ -23,6 +27,7 @@ def inspect(db_path,signal_path,now=None,integrity=False):
         if len(raw)>65536:raise ValueError('oversize')
         doc=json.loads(raw)
         if not isinstance(doc,dict) or not isinstance(doc.get('signals'),list):raise ValueError('invalid snapshot')
+        now=clock()
         a=age(doc.get('bridge_at'),now)
         status=doc.get('bridge_status')
         allowed=('ok','starting','account_selection_required','account_disabled_or_missing','source_error')
@@ -45,8 +50,12 @@ def inspect(db_path,signal_path,now=None,integrity=False):
             row=db.execute("SELECT value FROM diagnostics WHERE key='runtime'").fetchone()
             runtime=json.loads(row[0]) if row else {}
             if not isinstance(runtime,dict):raise ValueError('bad runtime')
-            a=age(runtime.get('at'),now)
-            checks['trader']={'ok':a is not None and a<=6000,'heartbeat_age_ms':a,'can_trade':runtime.get('can_trade') is True}
+            now=clock()
+            heartbeat=runtime.get('at')
+            a=age(heartbeat,now)
+            checks['trader']={'ok':a is not None and a<=6000,'heartbeat_age_ms':a,'heartbeat_at':heartbeat if type(heartbeat) is int else None,'checked_at':now,'can_trade':runtime.get('can_trade') is True}
+            if type(heartbeat) is int and heartbeat>now:
+                checks['trader']['clock_ahead_ms']=heartbeat-now
             reason=runtime.get('block_reason')
             if reason in ('session_busy','unresolved_halt','position_open','daily_risk_halt','daily_risk_floor','recovery_day_halt','cooldown','attempt_cooldown','execution_rules_missing'):checks['trader']['block_reason']=reason
             ready=runtime.get('quote_ready')
