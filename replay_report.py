@@ -18,6 +18,8 @@ def main():
         if row is None:
             print('No recording found');return
         data=decode(row[1])
+        if data.get('execution_model')=='delayed_ioc_depth':
+            print(json.dumps(dict(id=row[0],frames=len(data['frames']),note='Delayed IOC recording: legacy shadow replay cannot reproduce order arrival or partial execution.')));return
         results=replay(data,Shadow)
         stored={r[0]:dict(reason=r[1],net=r[2],exit=r[3],hold_ms=r[4]) for r in db.execute('SELECT variant,reason,net,exit,hold_ms FROM shadow_results WHERE id=?',(row[0],))}
         print(json.dumps(dict(id=row[0],frames=len(data['frames']),truncated=data['truncated'],end_reason=data['end_reason'],replay=results,stored_shadow=stored,exact_match=results==stored if stored and not data['truncated'] else None),indent=2,allow_nan=False))

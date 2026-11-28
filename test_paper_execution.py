@@ -1,0 +1,41 @@
+import unittest
+from paper_execution import rules,order_qty,ioc,apply_entry,net_pnl,RuleCache
+from depth_book import DepthBook
+
+RULE=dict(step='0.1',minimum='0.1',maximum='10',notional='5')
+Q=(1000,99.99,100.01,1.3,2.2,1)
+class Tests(unittest.TestCase):
+    def test_binance_rules(self):
+        row=dict(status='TRADING',contractType='PERPETUAL',quoteAsset='USDT',filters=[
+            dict(filterType='LOT_SIZE',stepSize='0.1',minQty='0.1',maxQty='100'),
+            dict(filterType='MARKET_LOT_SIZE',stepSize='0.1',minQty='0.1',maxQty='10'),
+            dict(filterType='MIN_NOTIONAL',notional='5')])
+        self.assertEqual(rules('binance',row),RULE)
+    def test_bybit_rules(self):
+        row=dict(status='Trading',contractType='LinearPerpetual',settleCoin='USDT',lotSizeFilter=dict(qtyStep='0.1',minOrderQty='0.1',maxMktOrderQty='10',minNotionalValue='5'))
+        self.assertEqual(rules('bybit',row),RULE)
+    def test_round_and_minimum(self):
+        self.assertEqual(order_qty(1.29,RULE,100),1.2)
+        self.assertEqual(order_qty(.19,RULE,10),0)
+        self.assertEqual(order_qty(100,RULE,100),10)
+    def test_partial_and_fee(self):
+        fill=ioc(Q,None,False,2.,RULE,.0005,.005)
+        self.assertEqual(fill['filled_qty'],1.3);self.assertEqual(fill['remaining_qty'],.7)
+        self.assertTrue(fill['partial'])
+        p=dict(entry=100.,sign=-1)
+        self.assertAlmostEqual(net_pnl(p,fill,.0006),(-1*(fill['price']-100)-.0006*(fill['price']+100))*1.3)
+    def test_depth_tolerance(self):
+        b=DepthBook('binance','TESTUSDT')
+        q=b.update(dict(e='depthUpdate',s='TESTUSDT',E=1000,u=1,b=[['99.99','1.3'],['99','100']],a=[['100.01','2']]))
+        r=ioc(q,b,False,2.,RULE,.0005,.005)
+        self.assertEqual(r['filled_qty'],1.3)
+        self.assertEqual(r['levels'],1)
+    def test_arrival_risk_overrun_not_discarded(self):
+        plan=dict(sign=-1,entry=100,stop=101,target=99,planned_risk=2.5,strategy='reverse_market_adaptive',original_plan={'entry':100})
+        fill=dict(price=99.5,filled_qty=2.,partial=False)
+        p=apply_entry(plan,fill,.0006,.0005,2.5,1000)
+        self.assertEqual(p['qty'],2.);self.assertTrue(p['risk_overrun'])
+        self.assertEqual(p['strategy'],'reverse_exec_adaptive')
+    def test_missing_rules(self):
+        self.assertIsNone(RuleCache().get('binance','TESTUSDT'))
+if __name__=='__main__':unittest.main()

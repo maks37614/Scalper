@@ -13,6 +13,7 @@ class Capture:
         self.position={k:position[k] for k in ('entry','qty','sign')}
         self.model=position.get('fill_model','bbo')
         self.fee=fee;self.slip=slip;self.limit=limit
+        self.execution_model=position.get('entry_model')
         self.frames=[];self.truncated=False
     def add(self,q,elapsed,book=None):
         if self.truncated:return
@@ -26,7 +27,7 @@ class Capture:
             price=(q[1] if sign==1 else q[2])*(1-sign*self.slip) if self.position['qty']<=(q[3] if sign==1 else q[4]) else None
         self.frames.append([elapsed,*q,price])
     def encode(self,end_ms,end_reason):
-        data=dict(version=VERSION,position=self.position,model=self.model,fee=self.fee,slip=self.slip,frames=self.frames,truncated=self.truncated,end_ms=end_ms,end_reason=end_reason)
+        data=dict(version=VERSION,position=self.position,model=self.model,execution_model=self.execution_model,fee=self.fee,slip=self.slip,frames=self.frames,truncated=self.truncated,end_ms=end_ms,end_reason=end_reason)
         raw=json.dumps(data,allow_nan=False,separators=(',',':')).encode()
         if len(raw)>MAX_RAW:return None
         blob=zlib.compress(raw,1)

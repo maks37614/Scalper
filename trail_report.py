@@ -19,7 +19,9 @@ def main():
         for raw,blob in db.execute('SELECT t.position,r.payload FROM replay_records r JOIN trades t ON t.id=r.id WHERE t.closed IS NOT NULL ORDER BY r.at DESC,r.id DESC LIMIT ?',(args.limit,)):
             scanned+=1
             try:
-                p=json.loads(raw);data=decode(blob);result=evaluate(data,p)
+                p=json.loads(raw);data=decode(blob)
+                if p.get('entry_model')=='delayed_ioc_depth':continue
+                result=evaluate(data,p)
                 key=(p.get('strategy','fixed'),p.get('fill_model','bbo'))
                 groups.setdefault(key,[]).append(result)
             except (ValueError,TypeError,KeyError,OverflowError,IndexError,zlib.error):invalid+=1
