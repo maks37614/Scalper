@@ -17,12 +17,13 @@ from risk_shadow import RiskShadow
 from polling import SnapshotCache, IdleGate
 from position_audit import PositionAudit
 from fast_impulse import live_candidate,DECISION_TTL
+from risk_budget import INITIAL,RISK,minimum_budget,daily_budget
 
 NOW=lambda:int(time.time()*1000)
 SIGNALS=Path(os.getenv('SIGNALS_FILE','/signals/signals.json'))
 SIGNAL_CACHE=SnapshotCache()
 DB=os.getenv('TRADER_DB','/data/trader.sqlite3')
-FEE=.0006; SLIP=.0005; STOP=.003; TARGET=.009; RISK=.0025; INITIAL=1000.; MAX_HOLD=15000
+FEE=.0006; SLIP=.0005; STOP=.003; TARGET=.009; MAX_HOLD=15000
 STRATEGY=os.getenv('SCALPER_STRATEGY','fixed')
 FLOW_EXIT=os.getenv('SCALPER_FLOW_EXIT','0')=='1'
 DEPTH=os.getenv('SCALPER_DEPTH','0')=='1'
@@ -85,6 +86,8 @@ def plan_checked(s,q,equity,now,risk_budget=None,mode='fixed',book=None):
     bound=s['price']*1.001 if book is not None else entry
     bound_stop=bound*(1-sign*distance)*(1-sign*SLIP)
     budget=equity*RISK if risk_budget is None else min(equity*RISK,risk_budget)
+    if not pos(budget):return None,'risk_budget'
+    if budget<minimum_budget(equity):return None,'risk_budget_below_minimum'
     qty=min(equity/bound,budget/(abs(bound-bound_stop)+FEE*(bound+bound_stop)))
     if not pos(qty): return None,'risk_budget'
     fill=None
@@ -174,7 +177,9 @@ class Ledger:
         if recovery['pending']:return 'unresolved_halt'
         if recovery['blocked_until'] is not None:return 'recovery_day_halt'
         if self.db.execute('SELECT 1 FROM trades WHERE closed IS NULL LIMIT 1').fetchone():return 'position_open'
-        if self.equity()<=0 or self.remaining_risk(now)<=0:return 'daily_risk_halt'
+        risk=daily_budget(self.db,now)
+        if risk['equity']<=0 or risk['remaining']<=0:return 'daily_risk_halt'
+        if risk['blocked']:return 'daily_risk_floor'
         last=self.db.execute('SELECT coalesce(max(opened),0) FROM trades').fetchone()[0]
         if now-last<30000:return 'cooldown'
         return None
@@ -194,9 +199,7 @@ class Ledger:
         with self.db:
             self.db.execute('INSERT OR REPLACE INTO diagnostics VALUES (?,?)',('runtime',json.dumps(data,allow_nan=False)))
     def remaining_risk(self,now):
-        day=now//86400000*86400000
-        pnl=self.db.execute('SELECT coalesce(sum(net),0) FROM trades WHERE closed>=?',(day,)).fetchone()[0]
-        return max(0.,.01*(self.equity()-pnl)+pnl)
+        return daily_budget(self.db,now)['remaining']
     def reserve(self,s,now):
         with self.db:
             self.db.execute('DELETE FROM attempts WHERE at<?',(now-86400000,))

@@ -22,7 +22,8 @@ class Test(unittest.TestCase):
   with tempfile.TemporaryDirectory() as d:
    path=os.path.join(d,'x.db');l=Ledger(path);self.assertTrue(l.reserve(S,N));self.assertFalse(l.reserve(S,N));l.open(S,plan(S,Q,1000,N));l.db.close();l=Ledger(path);self.assertFalse(l.can_trade(N));self.assertEqual(l.summary()['unresolved'],1);l.db.close()
  def test_remaining_budget(self):
-  p=plan(S,Q,1000,N,.1);self.assertIsNotNone(p);r=exit_plan(p,(N+1,p['stop'],p['stop']+.01,100,100,11),N+1);self.assertAlmostEqual(r[2],-.1,places=8)
+  p=plan(S,Q,1000,N,.5);self.assertIsNotNone(p);r=exit_plan(p,(N+1,p['stop'],p['stop']+.01,100,100,11),N+1);self.assertAlmostEqual(r[2],-.5,places=8)
+  self.assertEqual(plan_checked(S,Q,1000,N,.001)[1],'risk_budget_below_minimum')
   self.assertEqual(plan_checked(S,Q,1000,N,0)[1],'risk_budget')
  def test_rejection_reasons(self):
   self.assertEqual(plan_checked(S,(N,99,101,100,100,10),1000,N)[1],'spread')

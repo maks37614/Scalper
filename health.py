@@ -44,7 +44,7 @@ def inspect(db_path,signal_path,now=None,integrity=False):
             a=age(runtime.get('at'),now)
             checks['trader']={'ok':a is not None and a<=6000,'heartbeat_age_ms':a,'can_trade':runtime.get('can_trade') is True}
             reason=runtime.get('block_reason')
-            if reason in ('session_busy','unresolved_halt','position_open','daily_risk_halt','recovery_day_halt','cooldown','attempt_cooldown'):checks['trader']['block_reason']=reason
+            if reason in ('session_busy','unresolved_halt','position_open','daily_risk_halt','daily_risk_floor','recovery_day_halt','cooldown','attempt_cooldown'):checks['trader']['block_reason']=reason
             ready=runtime.get('quote_ready')
             checks['warm_sockets']={e:bool(isinstance(ready,dict) and ready.get(e) is True and checks['trader']['ok']) for e in ('binance','bybit')}
             active,unresolved,resolved=db.execute("SELECT count(CASE WHEN closed IS NULL THEN 1 END),count(CASE WHEN reason LIKE 'unresolved%' THEN 1 END),count(net) FROM trades").fetchone()
