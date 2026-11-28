@@ -51,6 +51,15 @@ def read_stats():
             depths={r['id']:json.loads(r['evidence']) for r in conn.execute('SELECT * FROM depth_metrics WHERE id IN (SELECT id FROM trades ORDER BY opened DESC LIMIT 50)')}
             for row in rows:row['depth']=depths.get(row['id'],{})
         except sqlite3.OperationalError:pass
+        stats['shadow']=[];stats['shadow_coverage']=[]
+        try:
+            stats['shadow_coverage']=[dict(r) for r in conn.execute('SELECT variant,count(*) AS n,sum(net IS NOT NULL) AS resolved,sum(reason IS NULL) AS pending FROM shadow_results WHERE at>=? GROUP BY variant',(int(time.time()*1000)-7*86400000,))]
+            stats['shadow']=[dict(r) for r in conn.execute("""
+                WITH paired AS (SELECT id FROM shadow_results WHERE at>=? GROUP BY id HAVING count(*)=4 AND count(net)=4)
+                SELECT s.variant,count(*) AS n,avg(s.net) AS mean_net,sum(s.net) AS net,sum(s.net>0) AS wins
+                FROM shadow_results s JOIN paired p ON s.id=p.id GROUP BY s.variant ORDER BY s.variant
+            """,(int(time.time()*1000)-7*86400000,))]
+        except sqlite3.OperationalError:pass
         stats['entry_groups']=[];stats['entry_rejections']=[]
         try:
             entries={r['id']:json.loads(r['evidence']) for r in conn.execute('SELECT * FROM entry_metrics WHERE id IN (SELECT id FROM trades ORDER BY opened DESC LIMIT 50)')}
@@ -125,6 +134,9 @@ def render():
         table += audit_table(('Стратегія','Модель','Вихід за потоком','Вік рішення мс','Угоди','Відомий PnL','Сер. PnL USDT','Win rate %','Сер. відхилення bps'),[(r['strategy'],r['fill_model'],r['flow_exit'],r['age_band'],r['n'],r['resolved'],number(r['mean_net']),number(100*r['wins']/r['resolved']) if r['resolved'] else '—',number(r['drift'])) for r in s['entry_groups']])
         table += '<h2>Відхилені входи з отриманою ціною (7 днів)</h2>'
         table += audit_table(('Причина','Кількість','Сер. вік мс','Сер. рух mid bps'),[(r['outcome'],r['n'],number(r['age']),number(r['drift'])) for r in s['entry_rejections']])
+        table += '<h2>Паралельні сценарії виходу (7 днів)</h2><p>Однаковий прийнятий вхід і розмір позиції. Не окремі рахунки; ризик варіантів різний. Порівняння PnL лише на спільних сигналах, де всі 4 виходи відомі.</p>'
+        table += audit_table(('Варіант','Сигнали','Відомі виходи','Очікують'),[(r['variant'],r['n'],r['resolved'],r['pending']) for r in s['shadow_coverage']])
+        table += audit_table(('Варіант','Спільні угоди','PnL USDT','Сер. PnL USDT','Win rate %'),[(r['variant'],r['n'],number(r['net']),number(r['mean_net']),number(100*r['wins']/r['n'])) for r in s['shadow']])
         status = 200
     except (sqlite3.Error, ValueError, KeyError, TypeError, OverflowError, OSError):
         notice = 'База угод поки недоступна. Перевірте запуск торгового контейнера.'

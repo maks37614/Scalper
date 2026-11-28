@@ -10,6 +10,7 @@ services:
       SCALPER_STRATEGY: ${SCALPER_STRATEGY:-fixed}
       SCALPER_FLOW_EXIT: ${SCALPER_FLOW_EXIT:-0}
       SCALPER_DEPTH: ${SCALPER_DEPTH:-0}
+      SCALPER_SHADOW: ${SCALPER_SHADOW:-1}
     mem_limit: 128m
     cpus: 0.35
     volumes:

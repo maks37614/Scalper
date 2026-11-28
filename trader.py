@@ -8,6 +8,7 @@ from depth_book import DepthBook
 from liquidity import LiquidityAudit
 from market_audit import Vacuum, ImpulseAudit
 from entry_audit import assess
+from shadow import Shadow, VARIANTS
 
 NOW=lambda:int(time.time()*1000)
 SIGNALS=Path(os.getenv('SIGNALS_FILE','/signals/signals.json'))
@@ -16,6 +17,7 @@ FEE=.0006; SLIP=.0005; STOP=.003; TARGET=.009; RISK=.0025; INITIAL=1000.; MAX_HO
 STRATEGY=os.getenv('SCALPER_STRATEGY','fixed')
 FLOW_EXIT=os.getenv('SCALPER_FLOW_EXIT','0')=='1'
 DEPTH=os.getenv('SCALPER_DEPTH','0')=='1'
+SHADOW=os.getenv('SCALPER_SHADOW','1')=='1'
 
 def pos(x):
     try: return type(x) in (int,float) and math.isfinite(x) and x>0
@@ -121,6 +123,9 @@ class Ledger:
             self.db.execute('CREATE TABLE IF NOT EXISTS depth_metrics(id TEXT PRIMARY KEY, evidence TEXT NOT NULL)')
             self.db.execute('CREATE TABLE IF NOT EXISTS entry_metrics(id TEXT PRIMARY KEY, at INTEGER NOT NULL, evidence TEXT NOT NULL)')
             self.db.execute('CREATE INDEX IF NOT EXISTS entry_metrics_at_idx ON entry_metrics(at)')
+            self.db.execute('CREATE TABLE IF NOT EXISTS shadow_results(id TEXT NOT NULL, variant TEXT NOT NULL, at INTEGER NOT NULL, reason TEXT, net REAL, exit REAL, hold_ms INTEGER, PRIMARY KEY(id,variant))')
+            self.db.execute('CREATE INDEX IF NOT EXISTS shadow_at_idx ON shadow_results(at)')
+            self.db.execute("UPDATE shadow_results SET reason='unresolved_restart' WHERE reason IS NULL")
             now=NOW()
             # Repair legacy interrupted transactions and keep the outcome consistent with the trade.
             for key,raw,reason,closed in self.db.execute("SELECT id,signal,reason,closed FROM trades WHERE closed IS NULL OR id NOT IN (SELECT id FROM outcomes) OR reason != (SELECT outcome FROM outcomes WHERE outcomes.id=trades.id)").fetchall():
@@ -173,12 +178,18 @@ class Ledger:
             return self.db.execute('INSERT OR IGNORE INTO attempts VALUES (?,?)',(ident(s),now)).rowcount==1
     def equity(self): return INITIAL+self.db.execute('SELECT coalesce(sum(net),0) FROM trades').fetchone()[0]
     def can_trade(self,now): return self.block_reason(now) is None
-    def open(self,s,p,route='unknown',quote_at=None,evidence=None):
+    def open(self,s,p,route='unknown',quote_at=None,evidence=None,shadow=False):
         with self.db:
             self.db.execute('INSERT INTO trades(id,signal,opened,position) VALUES(?,?,?,?)',(ident(s),json.dumps(s,allow_nan=False),p['opened_at'],json.dumps(p,allow_nan=False)))
             self._record(s,'entry',p['opened_at'])
             self._entry_metrics(s,evidence)
+            if shadow:
+                self.db.executemany('INSERT INTO shadow_results(id,variant,at) VALUES (?,?,?)',[(ident(s),v[0],p['opened_at']) for v in VARIANTS])
             self.db.execute('INSERT INTO execution_metrics(id,route,decision_age_ms,quote_age_ms) VALUES(?,?,?,?)',(ident(s),route,p['opened_at']-s['decision_at'],p['opened_at']-quote_at if quote_at is not None else -1))
+    def shadow_results(self,s,results):
+        if not results:return
+        with self.db:
+            self.db.executemany('UPDATE shadow_results SET reason=?,net=?,exit=?,hold_ms=? WHERE id=? AND variant=? AND reason IS NULL',[(r['reason'],r['net'],r['exit'],r['hold_ms'],ident(s),name) for name,r in results])
     def close(self,s,reason,price=None,net=None,metrics=None,flow=None,depth=None):
         if reason.startswith('unresolved'):
             if price is not None or net is not None: raise ValueError('unresolved fill cannot have pnl')
@@ -202,7 +213,7 @@ def log(event,**kwargs): print(json.dumps(dict(event=event,at=NOW(),**kwargs),al
 async def session(s,ledger,pool=None):
     p=None; opened=False; finalized=False; ws=None; best=worst=None; opened_monotonic=None; latched=None; depth_deadline=None; exit_state={}; flow=None; flow_task=None; flow_evidence=None
     started=time.monotonic(); exchange=s['exchange']; symbol=s['symbol']
-    route='cold';book=DepthBook(exchange,symbol) if DEPTH else None;depth_evidence=None;liquidity=None;impulse=None;opposing=None;support=None
+    route='cold';book=DepthBook(exchange,symbol) if DEPTH else None;depth_evidence=None;liquidity=None;impulse=None;opposing=None;support=None;shadow=None
     def quote_from(msg):return book.update(msg) if book is not None else parse_quote(exchange,symbol,msg)
     try:
         remaining=(s['decision_at']+1000-NOW())/1000
@@ -237,7 +248,8 @@ async def session(s,ledger,pool=None):
             if not eligible(s,NOW()):
                 ledger.record(s,'signal_expired',assess(s,q,NOW(),SLIP,p));return
             p['flow_exit_enabled']=FLOW_EXIT and STRATEGY=='adaptive'
-            ledger.open(s,p,route,q[0],assess(s,q,now,SLIP,p));opened=True;opened_monotonic=time.monotonic()
+            ledger.open(s,p,route,q[0],assess(s,q,now,SLIP,p),SHADOW);opened=True;opened_monotonic=time.monotonic()
+            if SHADOW:shadow=Shadow(p)
             best=worst=p['sign']*((q[1] if p['sign']==1 else q[2])/p['entry']-1)*10000
             exit_state['peak']=q[1] if p['sign']==1 else q[2]
             impulse=ImpulseAudit(p);depth_evidence={'impulse':impulse.summary()}
@@ -256,7 +268,7 @@ async def session(s,ledger,pool=None):
         gap=4.5 if exchange=='bybit' else 3.
         while True:
             remain=min(gap-(time.monotonic()-last_monotonic),MAX_HOLD/1000+gap-(time.monotonic()-opened_monotonic))
-            if depth_deadline is not None:remain=min(remain,depth_deadline-time.monotonic())
+            if not finalized and depth_deadline is not None:remain=min(remain,depth_deadline-time.monotonic())
             if remain<=0:raise TimeoutError('quote gap or exit deadline')
             q=quote_from(json.loads(await asyncio.wait_for(ws.recv(),timeout=remain)))
             now=NOW()
@@ -268,6 +280,10 @@ async def session(s,ledger,pool=None):
             last=q;last_monotonic=time.monotonic()
             # Wall-clock corrections must not extend the holding period.
             elapsed=int((time.monotonic()-opened_monotonic)*1000)
+            if shadow is not None and shadow.pending():ledger.shadow_results(s,shadow.update(q,elapsed,book,FEE,SLIP))
+            if finalized:
+                if shadow is None or not shadow.pending():return
+                continue
             mark=p['sign']*((q[1] if p['sign']==1 else q[2])/p['entry']-1)*10000
             best=max(best,mark);worst=min(worst,mark)
             quote=q[1] if p['sign']==1 else q[2]
@@ -295,7 +311,8 @@ async def session(s,ledger,pool=None):
                     depth_evidence['exit']=book.evidence(p['sign'])
                     depth_evidence['exit_fill']=book.fill(p['sign']==-1,p['qty'],SLIP) if price is not None else None
                 ledger.close(s,reason,price,net,(best,worst,elapsed),flow_evidence,depth_evidence);finalized=True
-                log('exit',symbol=symbol,reason=reason,price=price,net=net,summary=ledger.summary());return
+                log('exit',symbol=symbol,reason=reason,price=price,net=net,summary=ledger.summary())
+                if reason.startswith('unresolved') or shadow is None or not shadow.pending():return
     except asyncio.CancelledError:
         if opened and not finalized:
             ledger.close(s,'unresolved_shutdown',metrics=(best,worst,int((time.monotonic()-opened_monotonic)*1000)),flow=flow.snapshot(time.monotonic(),p['sign']) if flow else None,depth=depth_evidence)
@@ -309,10 +326,14 @@ async def session(s,ledger,pool=None):
             reason='unresolved_depth' if depth_deadline is not None else 'unresolved_stream'
             ledger.close(s,reason,metrics=(best,worst,int((time.monotonic()-opened_monotonic)*1000)),flow=flow.snapshot(time.monotonic(),p['sign']) if flow else None,depth=depth_evidence)
             log('unresolved',symbol=symbol,reason=reason,error=type(exc).__name__)
-        elif not finalized:
+        elif finalized:
+            log('shadow_interrupted',symbol=symbol,error=type(exc).__name__)
+        else:
             ledger.record(s,'no_fill_'+type(exc).__name__)
             log('no_fill',symbol=symbol,error=type(exc).__name__,route=route,elapsed_ms=int((time.monotonic()-started)*1000))
     finally:
+        if shadow is not None and shadow.pending():
+            ledger.shadow_results(s,shadow.abort('unresolved_observation_end',int((time.monotonic()-opened_monotonic)*1000)))
         if flow_task is not None:
             flow_task.cancel();await asyncio.gather(flow_task,return_exceptions=True)
         if ws is not None:
@@ -342,7 +363,7 @@ async def main():
     stop=asyncio.Event()
     loop=asyncio.get_running_loop()
     for sig in (signal.SIGTERM,signal.SIGINT):loop.add_signal_handler(sig,stop.set)
-    log('startup',strategy=STRATEGY,depth=DEPTH,flow_exit=FLOW_EXIT and STRATEGY=='adaptive',summary=ledger.summary());last_attempt=0.;last_status=0.;last_diag=0.;last_bridge=None
+    log('startup',strategy=STRATEGY,depth=DEPTH,shadow=SHADOW,flow_exit=FLOW_EXIT and STRATEGY=='adaptive',summary=ledger.summary());last_attempt=0.;last_status=0.;last_diag=0.;last_bridge=None
     seen=set(); pending={}; initialized=False
     try:
         while not stop.is_set():
@@ -370,7 +391,7 @@ async def main():
                     ledger.missed_if_available(s,'expired_without_attempt' if bridge_status=='ok' else 'bridge_unavailable')
                     pending.pop(key,None)
             if time.monotonic()-last_diag>=2 or bridge_status!=last_bridge:
-                ledger.diagnostics(at=now,strategy=STRATEGY,depth=DEPTH,flow_exit=FLOW_EXIT and STRATEGY=='adaptive',bridge_status=bridge_status,bridge_at=bridge_at,history_count=len(signals),fresh_count=len(valid),newest=newest,can_trade=not block and bridge_status=='ok',block_reason=block,quote_ready=pool.ready())
+                ledger.diagnostics(at=now,strategy=STRATEGY,depth=DEPTH,shadow=SHADOW,flow_exit=FLOW_EXIT and STRATEGY=='adaptive',bridge_status=bridge_status,bridge_at=bridge_at,history_count=len(signals),fresh_count=len(valid),newest=newest,can_trade=not block and bridge_status=='ok',block_reason=block,quote_ready=pool.ready())
                 last_diag=time.monotonic()
                 if bridge_status!=last_bridge:log('bridge',status=bridge_status);last_bridge=bridge_status
             if time.monotonic()-last_status>=60:
