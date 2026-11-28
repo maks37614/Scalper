@@ -24,3 +24,10 @@ Never use down -v unless deliberately deleting paper trading history. A restart 
 
 ## Defaults and limitations
 The bot uses a separate SQLite ledger, 1000 USDT initial virtual balance, fixed 0.30% stop and 0.90% target, 15s nominal holding limit, 0.25% modeled risk including ordinary fees/slippage, 1% UTC daily loss limit, one position, 30s entry cooldown, max 1x notional. Fee 0.06% each side, slippage 0.05% each side, max spread 0.08%, entry deviation <=0.1%. Decision age <=1s, original activity <=2.5s. Parameters currently fixed in trader.py, not a web panel. Quotes can gap and losses exceed modeled risk; unresolved exits halt subsequent entries. No real orders, funding, exchange filters, full depth, trailing/adaptive exits or actual execution latency measurement. Opening a new public quote socket after a signal can lead to many missed entries. Hunter history depends on notification limits. Live-market integration and deployment not yet validated. This project uses small extra host resources. Offline tests: python -m pip install websockets==16.0; python -m unittest -v test_trader.py.
+
+## Read-only dashboard at trader.h00k.top
+The separate dashboard listens on 127.0.0.1:8317 on the host. It reads the paper SQLite ledger without opening real orders or modifying records. No configuration controls yet. Check using GET:
+    
+    curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8317/
+
+For public access create a DNS A record trader pointing to the VPS, configure a separate Nginx virtual host with HTTPS and password authentication. Do not expose port 8317 or the database publicly. See DASHBOARD.md.

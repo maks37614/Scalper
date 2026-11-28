@@ -1,0 +1,103 @@
+"""Local-only read-only paper-trading statistics. TLS/auth belong to the host proxy."""
+import html
+import json
+import sqlite3
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+DB = 'file:/data/trader.sqlite3?mode=ro'
+
+def esc(value):
+    return html.escape(str(value), quote=True)
+
+def number(value, digits=2):
+    return '—' if value is None else f'{value:.{digits}f}'
+
+def timestamp(value):
+    return '—' if value is None else datetime.fromtimestamp(value / 1000, timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
+
+def read_stats():
+    with sqlite3.connect(DB, uri=True, timeout=1) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute('PRAGMA query_only=ON')
+        conn.execute('BEGIN')
+        stats = dict(conn.execute("""
+            SELECT count(*) AS entries, coalesce(sum(net > 0),0) AS wins,
+            coalesce(sum(net < 0),0) AS losses,
+            coalesce(sum(net IS NOT NULL),0) AS resolved,
+            coalesce(sum(closed IS NULL),0) AS active,
+            coalesce(sum(reason LIKE 'unresolved%'),0) AS unresolved,
+            coalesce(sum(net),0) AS net,
+            coalesce(sum(CASE WHEN net>0 THEN net END),0) AS gain,
+            coalesce(-sum(CASE WHEN net<0 THEN net END),0) AS loss
+            FROM trades
+        """).fetchone())
+        rows = [dict(r) for r in conn.execute("""
+            SELECT signal, position, opened, closed, reason, exit, net
+            FROM trades ORDER BY opened DESC LIMIT 50
+        """)]
+    return stats, rows
+
+def render():
+    try:
+        s, trades = read_stats()
+        metrics = [
+            ('Демо-баланс', number(1000+s['net'])+' USDT'),
+            ('Чистий PnL', number(s['net'])+' USDT'),
+            ('Угоди / активні', f"{s['entries']} / {s['active']}"),
+            ('Win Rate', number(100*s['wins']/s['resolved'])+'%' if s['resolved'] else '—'),
+            ('Profit Factor', number(s['gain']/s['loss']) if s['loss'] else '—'),
+            ('Невизначені виходи', s['unresolved']),
+        ]
+        notice = 'Нові входи заблоковано: є невизначений вихід.' if s['unresolved'] else 'Тільки завершені угоди з відомим результатом враховано в PnL. Стан процесу перевіряється через Docker.'
+        cards = ''.join(f'<div class="metric"><small>{esc(k)}</small><strong>{esc(v)}</strong></div>' for k,v in metrics)
+        rows = []
+        for trade in trades:
+            signal = json.loads(trade['signal'])
+            p = json.loads(trade['position'])
+            values = [timestamp(trade['opened']),signal.get('exchange',''),signal.get('symbol',''),
+                      'LONG' if signal.get('direction')=='up' else 'SHORT',
+                      number(p.get('entry'),8),number(p.get('stop'),8),number(p.get('target'),8),
+                      number(trade['exit'],8),trade['reason'] or 'open',number(trade['net'])]
+            rows.append('<tr>'+''.join(f'<td>{esc(v)}</td>' for v in values)+'</tr>')
+        table = '<div class="scroll"><table><thead><tr>' + ''.join(f'<th>{h}</th>' for h in ('Час UTC','Біржа','Монета','Сторона','Вхід','SL','TP','Вихід','Причина','PnL USDT')) + '</tr></thead><tbody>' + (''.join(rows) or '<tr><td colspan="10">Угод ще немає.</td></tr>') + '</tbody></table></div>'
+        status = 200
+    except (sqlite3.Error, ValueError, KeyError, TypeError, OverflowError, OSError):
+        notice = 'База угод поки недоступна. Перевірте запуск торгового контейнера.'
+        cards = table = ''
+        status = 503
+    body = '''<!doctype html><html lang="uk"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="10">
+<title>h00k Scalper</title><style>
+:root{color-scheme:dark;font-family:system-ui,sans-serif}body{margin:0;background:#101319;color:#e7ebf1}main{max-width:1150px;margin:auto;padding:24px}header{display:flex;gap:12px;align-items:center;flex-wrap:wrap}h1{font-size:24px}span{color:#80d8c1;font-size:13px}p,small{color:#aab3c0}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:12px}.metric{border:1px solid #303743;background:#181d26;padding:16px;border-radius:10px;display:grid;gap:8px}strong{font-size:20px}.scroll{overflow:auto}table{width:100%;border-collapse:collapse;font-size:13px;white-space:nowrap}td,th{text-align:left;padding:12px 10px;border-bottom:1px solid #303743}th{color:#aab3c0}footer{color:#aab3c0;font-size:12px;margin-top:20px}
+</style></head><body><main><header><h1>h00k Scalper</h1><span>PAPER TRADING · READ ONLY</span></header>'''
+    body += '<p>'+esc(notice)+'</p><section class="grid">'+cards+'</section><h2>Останні угоди</h2>'+table
+    body += '<footer>Демо-стратегія: SL 0,30% · TP 0,90% · Ризик 0,25%. Реальних ордерів немає. Оновлення кожні 10 секунд.</footer></main></body></html>'
+    return status, body.encode('utf-8')
+
+class Handler(BaseHTTPRequestHandler):
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(5)
+    def do_GET(self):
+        if self.path != '/':
+            self.send_error(404)
+            return
+        status, data = render()
+        self.send_response(status)
+        self.send_header('Content-Type','text/html; charset=utf-8')
+        self.send_header('Content-Length',str(len(data)))
+        self.send_header('Cache-Control','no-store')
+        self.send_header('X-Content-Type-Options','nosniff')
+        self.send_header('X-Frame-Options','DENY')
+        self.send_header('Content-Security-Policy',"default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            pass
+    def log_message(self, *args):
+        pass
+
+if __name__ == '__main__':
+    HTTPServer(('0.0.0.0',8317),Handler).serve_forever()

@@ -16,5 +16,24 @@ services:
       options:
         max-size: '10m'
         max-file: '3'
+  dashboard:
+    build: .
+    command: ["python", "-u", "dashboard.py"]
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 64m
+    cpus: 0.15
+    ports:
+      - "127.0.0.1:8317:8317"
+    volumes:
+      - trader_data:/data:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: '5m'
+        max-file: '2'
 volumes:
   trader_data:
