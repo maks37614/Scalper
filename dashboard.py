@@ -8,6 +8,9 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from performance import read_performance, chart_svg
 from recovery import state as recovery_state
+from urllib.parse import urlsplit, parse_qs
+from replay_capture import decode
+from trade_view import ID, link, samples, net_series, exit_quality, chart, num
 
 DB = 'file:/data/trader.sqlite3?mode=ro'
 
@@ -187,8 +190,8 @@ def render():
                       'LONG' if signal.get('direction')=='up' else 'SHORT',
                       number(p.get('entry'),8),number(p.get('stop'),8),number(p.get('target'),8),
                       number(trade['exit'],8),p.get('strategy','fixed'),trade['reason'] or 'open',number(trade['net']),execution.get('route','—'),execution.get('decision_age_ms','—'),number(execution.get('best_bps')),number(execution.get('worst_bps')),execution.get('hold_ms') if execution.get('hold_ms') is not None else '—',flow.get('status','—'),number(flow.get('recent_delta_pct')),number(flow.get('recent_usd')),number(flow.get('pace_ratio')),p.get('fill_model','bbo'),number(entry_fill.get('impact_bps')),number(exit_fill.get('impact_bps')),entry_fill.get('levels','—'),exit_fill.get('levels','—'),number(liquidity.get('largest_usd')),counts.get('depletion','—'),counts.get('refill','—'),counts.get('absorption_candidate','—'),vacuum.get('opposing',{}).get('events','—'),vacuum.get('support',{}).get('events','—'),candidate.get('kind','Немає ознаки' if impulse else '—'),('Так' if candidate['opposing_flow'] else 'Ні') if candidate else '—',number(entry_audit.get('signed_entry_bps')),number(entry_audit.get('mid_move_bps')),number(entry_audit.get('execution_cost_bps')),entry_audit.get('hunter_delay_ms','—'),entry_impulse.get('label','—'),number(entry_impulse.get('pace_ratio')),number(entry_impulse.get('delta5')),number(entry_impulse.get('delta_prev10')),number(entry_impulse.get('move15_pct')),number(position_audit.get('best_net')),number(position_audit.get('worst_net')),number(position_audit.get('drawdown_usd')),position_audit.get('samples','—'),position_audit.get('missing','—'),position_audit.get('max_gap_ms') if position_audit.get('max_gap_ms') is not None else '—']
-            rows.append('<tr>'+''.join(f'<td>{esc(v)}</td>' for v in values)+'</tr>')
-        table = '<div class="scroll"><table><thead><tr>' + ''.join(f'<th>{h}</th>' for h in ('Час UTC','Біржа','Монета','Сторона','Вхід','SL','TP','Вихід','Стратегія','Причина','PnL USDT','WS','Вхід мс','MFE bps','MAE bps','Утримання мс','Потік','Delta 2с %','Обсяг 2с USDT','Темп 2с/2с','Модель','Вхід impact bps','Вихід impact bps','Рівнів вхід','Рівнів вихід','Макс. щільність USDT','Зменшення','Відновлення','Можл. поглинання','Вакуум проти руху','Вакуум підтримки','Ознака невдалого імпульсу','Протилежна Delta','Відхилення входу bps','Рух mid bps','Витрати входу bps','Hunter мс','Стан імпульсу на вході','Темп 5с/попер. 10с','Delta 5с за напрямом %','Delta попер. 10с %','Рух 15с за напрямом %','Макс. модельний PnL USDT','Мін. модельний PnL USDT','Просадка позиції USDT','Доступні оцінки','Немає ліквідності','Макс. інтервал оцінок мс')) + '</tr></thead><tbody>' + (''.join(rows) or '<tr><td colspan="48">Угод ще немає.</td></tr>') + '</tbody></table></div>'
+            rows.append('<tr><td><a href="'+esc(link(trade['id']))+'">Графік</a></td>'+''.join(f'<td>{esc(v)}</td>' for v in values)+'</tr>')
+        table = '<div class="scroll"><table><thead><tr>' + ''.join(f'<th>{h}</th>' for h in ('Деталі','Час UTC','Біржа','Монета','Сторона','Вхід','SL','TP','Вихід','Стратегія','Причина','PnL USDT','WS','Вхід мс','MFE bps','MAE bps','Утримання мс','Потік','Delta 2с %','Обсяг 2с USDT','Темп 2с/2с','Модель','Вхід impact bps','Вихід impact bps','Рівнів вхід','Рівнів вихід','Макс. щільність USDT','Зменшення','Відновлення','Можл. поглинання','Вакуум проти руху','Вакуум підтримки','Ознака невдалого імпульсу','Протилежна Delta','Відхилення входу bps','Рух mid bps','Витрати входу bps','Hunter мс','Стан імпульсу на вході','Темп 5с/попер. 10с','Delta 5с за напрямом %','Delta попер. 10с %','Рух 15с за напрямом %','Макс. модельний PnL USDT','Мін. модельний PnL USDT','Просадка позиції USDT','Доступні оцінки','Немає ліквідності','Макс. інтервал оцінок мс')) + '</tr></thead><tbody>' + (''.join(rows) or '<tr><td colspan="49">Угод ще немає.</td></tr>') + '</tbody></table></div>'
         table += '<h2>Результати спроб (7 днів)</h2><p>'+esc(' · '.join(str(x['outcome'])+': '+str(x['n']) for x in s['outcomes']) or 'Спроб ще немає.')+'</p>'
         table += '<h2>Спостережені сигнали (7 днів)</h2><p>'+esc(' · '.join(str(x['reason'])+': '+str(x['n']) for x in s['observations']) or 'Нових сигналів ще немає.')+'</p>'
         table += '<h2>Результати окремо за режимами</h2><p>'+esc(' · '.join(str(x['mode'])+': '+str(x['resolved'])+'/'+str(x['n'])+' угод з відомим PnL, '+number(x['net'])+' USDT' for x in s['strategies']) or 'Угод ще немає.')+'</p>'
@@ -229,15 +232,66 @@ def render():
     body += '<footer>Демо-стратегії: fixed SL 0,30%; adaptive SL 0,15–0,50%. TP 0,90% · Ризик до 0,25%. Реальних ордерів немає. Оновлення кожні 10 секунд.</footer></main></body></html>'
     return status, body.encode('utf-8')
 
+def render_trade(trade_id):
+    if not ID.fullmatch(trade_id):return 404,b'Not found'
+    try:
+        with closing(sqlite3.connect(DB,uri=True,timeout=1)) as conn:
+            conn.row_factory=sqlite3.Row
+            conn.execute('PRAGMA query_only=ON');conn.execute('BEGIN')
+            row=conn.execute('SELECT * FROM trades WHERE id=?',(trade_id,)).fetchone()
+            if row is None:return 404,b'Not found'
+            signal=json.loads(row['signal']);p=json.loads(row['position'])
+            def optional(sql):
+                try:return conn.execute(sql,(trade_id,)).fetchone()
+                except sqlite3.OperationalError:return None
+            execution=optional('SELECT hold_ms FROM execution_metrics WHERE id=?')
+            hold=execution[0] if execution and type(execution[0]) is int and 0<=execution[0]<=60000 else None
+            depth=optional('SELECT evidence FROM depth_metrics WHERE id=?')
+            audit=(json.loads(depth[0]).get('position_audit') or {}) if depth else {}
+            recording=optional('SELECT payload FROM replay_records WHERE id=?')
+        side='LONG' if p['sign']==1 else 'SHORT'
+        title=f"{signal['symbol']} · {signal['exchange']} · {side}"
+        gap,ratio=exit_quality(audit.get('best_net'),row['net'])
+        details=[('Час входу UTC',timestamp(row['opened'])),('Вхід',number(p['entry'],8)),('Початковий SL',number(p['stop'],8)),('TP',number(p['target'],8)),('Вихід',number(row['exit'],8)),('Причина',row['reason'] or 'open'),('Чистий PnL USDT',number(row['net'])),('Найкращий спостережений PnL',number(audit.get('best_net'))),('Різниця до спостереженого максимуму',number(gap)),('Частка максимуму %',number(ratio)),('Просадка позиції USDT',number(audit.get('drawdown_usd'))),('Утримання мс',hold if hold is not None else '—')]
+        body='<h1>'+esc(title)+'</h1><div class="grid">'+''.join('<div><small>'+esc(k)+'</small><strong>'+esc(v)+'</strong></div>' for k,v in details)+'</div>'
+        body+='<p>Різниця з максимумом є ретроспективною оцінкою, не доказом можливості передбачити найкращий вихід. Частку показано лише при невід’ємному PnL та додатному максимумі.</p>'
+        if recording is None:body+='<p>Запис Replay відсутній або вже видалений за лімітом зберігання.</p>'
+        else:
+            try:
+                data=decode(recording[0]);points=samples(data)
+                if any(data['position'][k]!=p[k] for k in ('entry','qty','sign')):raise ValueError('position mismatch')
+                markers=[(0,p['entry'],'Вхід','#80d8c1')]
+                if hold is not None and num(row['exit']):markers.append((hold,row['exit'],'Вихід','#f2bc78'))
+                body+='<h2>Котирування BID / ASK</h2><p>BID — блакитна, ASK — фіолетова, сіра зона — після завершення основної позиції. SL початковий, не історія trailing stop. Точки мають підказки з часом і ціною.</p>'
+                body+=chart([('BID',[(t,b) for t,b,_,_ in points],'#76b7ed'),('ASK',[(t,a) for t,_,a,_ in points],'#b59be8')],[('Вхід',p['entry'],'#80d8c1'),('SL',p['stop'],'#e37580'),('TP',p['target'],'#80d8c1')],markers,hold)
+                net=net_series(data,hold)
+                body+='<h2>Модельний PnL до виходу</h2><p>Тільки записані оцінки виконання повного обсягу; розриви при відсутній ліквідності або інтервалі понад секунду. Без відомого часу виходу графік PnL не будується.</p>'
+                body+=chart([('PnL',net,'#80d8c1')],[('0 USDT',0,'#657184')],[(hold,row['net'],'Вихід','#f2bc78')] if hold is not None and num(row['net']) else [],unit='USDT')
+                body+='<p>Кадрів: '+esc(len(points))+' · '+('Запис обрізано. ' if data['truncated'] else '')+'Причина завершення запису: '+esc(data['end_reason'])+'. Не повний ринковий потік.</p>'
+            except (ValueError,TypeError,KeyError,OverflowError,IndexError):body+='<p>Запис Replay пошкоджений або несумісний.</p>'
+        page='<!doctype html><html lang="uk"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Scalper · Угода</title><style>:root{color-scheme:dark;font-family:system-ui}body{background:#101319;color:#e7ebf1;margin:24px}main{max-width:1150px;margin:auto}a{color:#80d8c1}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px}.grid div{border:1px solid #303743;padding:12px;border-radius:8px}small,strong{display:block}p,small{color:#aab3c0}</style><main><a href="/">← Статистика</a>'+body+'</main></html>'
+        return 200,page.encode('utf-8')
+    except (sqlite3.Error,ValueError,TypeError,KeyError,OverflowError,OSError):
+        return 503,b'Trade data unavailable'
+
 class Handler(BaseHTTPRequestHandler):
     def setup(self):
         super().setup()
         self.connection.settimeout(5)
     def do_GET(self):
-        if self.path != '/':
-            self.send_error(404)
-            return
-        status, data = render()
+        if self.path == '/':
+            status,data=render()
+        elif len(self.path)<=512:
+            try:
+                parsed=urlsplit(self.path)
+                query=parse_qs(parsed.query,max_num_fields=1)
+                ids=query.get('id',[])
+                if parsed.path!='/trade' or len(ids)!=1:raise ValueError('bad request')
+                status,data=render_trade(ids[0])
+            except ValueError:
+                self.send_error(404);return
+        else:
+            self.send_error(404);return
         self.send_response(status)
         self.send_header('Content-Type','text/html; charset=utf-8')
         self.send_header('Content-Length',str(len(data)))

@@ -24,3 +24,4 @@
 !test_*.py
 !impulse_entry.py
 !position_audit.py
+!trade_view.py
