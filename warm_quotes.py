@@ -19,13 +19,14 @@ async def connect(url, timeout=3):
                                     max_size=65536,max_queue=16,ping_interval=15,ping_timeout=10)
 
 class WarmPool:
-    def __init__(self,depth=False):
+    def __init__(self,depth=False,exchanges=None):
+        self.exchanges=tuple(URLS) if exchanges is None else tuple(exchanges)
         self.hot=HotQuote(connect,depth)
         self.slots = {}
         self.tasks = []
         self.wake = {e:asyncio.Event() for e in URLS}
     def start(self):
-        self.tasks = [asyncio.create_task(self.maintain(e)) for e in URLS]
+        self.tasks = [asyncio.create_task(self.maintain(e)) for e in self.exchanges]
     def ready(self):
         return {e:e in self.slots and self.slots[e].state is State.OPEN for e in URLS}
     def update_hot(self,symbol):self.hot.update(symbol)

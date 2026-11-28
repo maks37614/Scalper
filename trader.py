@@ -21,6 +21,7 @@ from risk_budget import INITIAL,RISK,minimum_budget,daily_budget
 from reverse_trade import reverse_plan, reverse_net_exit
 from paper_execution import RuleCache,setting,order_qty,ioc,apply_entry,net_pnl
 from impulse_quality import entry_gate
+from market_universe import admitted as universe_admitted
 
 NOW=lambda:int(time.time()*1000)
 SIGNALS=Path(os.getenv('SIGNALS_FILE','/signals/signals.json'))
@@ -29,12 +30,13 @@ DB=os.getenv('TRADER_DB','/data/trader.sqlite3')
 FEE=.0006; SLIP=.0005; STOP=.003; TARGET=.009; MAX_HOLD=15000
 STRATEGY=os.getenv('SCALPER_STRATEGY','fixed')
 QUALITY=os.getenv('SCALPER_QUALITY','0')=='1'
+BINANCE_ONLY=os.getenv('SCALPER_BINANCE_UNIVERSE','0')=='1'
 REVERSE=not QUALITY and os.getenv('SCALPER_REVERSE','0')=='1'
 EXECUTION=(REVERSE or QUALITY) and os.getenv('SCALPER_REALISTIC_EXECUTION','1')=='1'
 ENTRY_DELAY=setting('SCALPER_ENTRY_DELAY_MS',100,0,1000)
 EXIT_DELAY=setting('SCALPER_EXIT_DELAY_MS',100,0,1000)
 IOC_TOLERANCE=setting('SCALPER_IOC_TOLERANCE_BPS',50,1,1000)/10000
-FEES={e:setting('SCALPER_'+e.upper()+'_TAKER_FEE',FEE,0,.01) for e in ('binance','bybit')}
+FEES={e:setting('SCALPER_'+e.upper()+'_TAKER_FEE',FEE,0,.01) for e in (('binance',) if BINANCE_ONLY else ('binance','bybit'))}
 RULES=RuleCache()
 STRATEGY_LABEL=('quality_exec_'+STRATEGY if EXECUTION else 'quality_'+STRATEGY) if QUALITY else ('reverse_exec_net30_30_'+STRATEGY if EXECUTION else 'reverse_market_net30_30_'+STRATEGY if REVERSE else STRATEGY)
 FLOW_EXIT=os.getenv('SCALPER_FLOW_EXIT','0')=='1'
@@ -60,7 +62,7 @@ def signal_shape(s):
     return isinstance(s,dict) and s.get('exchange') in ('binance','bybit') and s.get('direction') in ('up','down') and isinstance(s.get('symbol'),str) and bool(re.fullmatch(r'[A-Z0-9]{1,32}USDT',s['symbol'])) and pos(s.get('price')) and type(s.get('signal_at')) is int and type(s.get('decision_at')) is int and 0<s['signal_at']<=s['decision_at']<=9999999999999
 
 def eligible(s,now):
-    return signal_shape(s) and live_candidate(s,now)
+    return signal_shape(s) and live_candidate(s,now) and (not BINANCE_ONLY or universe_admitted(s,now))
 
 def ident(s): return f"{s['exchange']}:{s['symbol']}:{s['direction']}:{s['signal_at']}"
 
@@ -507,7 +509,8 @@ def read_snapshot(now):
         meta=sanitize_source(data.get('source'))
         if meta.get('kind')!='independent_market_v1':return [],'source_error',at,{},{}
         if status!='ok':return [],status if status in ('starting','account_selection_required','account_disabled_or_missing','source_error') else 'bridge_unknown',at,meta,{}
-        signals=[s for s in data['signals'][:25] if signal_shape(s)]
+        if BINANCE_ONLY and meta.get('binance_universe')!=1:return [],'source_error',at,meta,{}
+        signals=[s for s in data['signals'][:25] if signal_shape(s) and (not BINANCE_ONLY or universe_admitted(s,now))]
         raw_seen=data.get('first_seen')
         seen={signal_key(s):raw_seen[signal_key(s)] for s in signals if isinstance(raw_seen,dict) and valid_time(raw_seen.get(signal_key(s)))}
         return signals,status,at,meta,seen
@@ -524,7 +527,7 @@ async def main():
         os.close(lock);raise
     if (EXECUTION or QUALITY) and not DEPTH:
         ledger.db.close();os.close(lock);raise ValueError('Quality or realistic execution requires SCALPER_DEPTH=1')
-    pool=WarmPool(DEPTH);pool.start();task=None
+    pool=WarmPool(DEPTH,('binance',) if BINANCE_ONLY else None);pool.start();task=None
     rule_tasks=[asyncio.create_task(RULES.refresh(e,log)) for e in FEES] if EXECUTION else []
     stop=asyncio.Event()
     loop=asyncio.get_running_loop()

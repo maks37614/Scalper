@@ -16,6 +16,7 @@ from activity_profile import profile,qualifies
 from micro_impulse import MicroTape
 from impulse_context import context
 from impulse_quality import assess as assess_quality, REASONS as QUALITY_REASONS
+from market_universe import Universe,volume_trade,MIN_24H,TICKER_TTL
 from websockets.exceptions import WebSocketException
 import websockets
 
@@ -26,6 +27,7 @@ SHARD=80
 MAX_SIGNALS=25
 MICRO=os.getenv('SCALPER_MICRO','0')=='1'
 QUALITY=os.getenv('SCALPER_QUALITY','0')=='1'
+BINANCE_ONLY=os.getenv('SCALPER_BINANCE_UNIVERSE','0')=='1'
 URLS={'binance':'wss://fstream.binance.com/market/ws','bybit':'wss://stream.bybit.com/v5/public/linear'}
 
 def catalog_rows(exchange,rows):
@@ -101,7 +103,7 @@ class Tape:
         self.rows=deque(maxlen=61);self.last_at=0;self.last_id=None;self.started=0;self.last_signal=0
         self.micro=MicroTape() if MICRO or quality else None
 
-    def push(self,at,price,usd,sign,event,now,exchange,symbol):
+    def push(self,at,price,usd,sign,event,now,exchange,symbol,allow_signal=True):
         self.quality_rejection=None
         if not 0<=now-at<=1500:return None
         if exchange=='binance' and self.last_id is not None and event<=self.last_id:return None
@@ -115,20 +117,20 @@ class Tape:
         second=at//1000;candidate=None
         if not self.rows or self.rows[-1][0]!=second:
             # Evaluate completed seconds only; no future trades enter the features.
-            if self.rows and self.rows[-1][0]==second-1:
+            if allow_signal and self.rows and self.rows[-1][0]==second-1:
                 candidate=self.detect(second,now,exchange,symbol)
             self.rows.append([second,price,price,price,price,0.,0.,0,at])
         r=self.rows[-1]
         r[2]=price;r[3]=min(r[3],price);r[4]=max(r[4],price)
         r[5 if sign==1 else 6]+=usd;r[7]+=1;r[8]=at
         while self.rows and self.rows[0][0]<second-60:self.rows.popleft()
-        if candidate is None and now-self.last_signal>=15000:
+        if allow_signal and candidate is None and now-self.last_signal>=15000:
             w=shock_window(r,self.rows[-2] if len(self.rows)>1 else None,at)
             if w is not None:
                 candidate=self.make_signal(w,at,now,exchange,symbol,price,'shock_1s')
                 candidate['shock_window']=w
         if self.micro is not None:
-            evidence=self.micro.push(at,price,usd,sign,MICRO and candidate is None and now-self.last_signal>=15000)
+            evidence=self.micro.push(at,price,usd,sign,allow_signal and MICRO and candidate is None and now-self.last_signal>=15000)
             if evidence is not None:
                 candidate=self.make_signal(evidence,at,now,exchange,symbol,price,'micro_'+str(evidence['window_ms'])+'ms')
                 candidate['micro_window']=evidence
@@ -200,7 +202,10 @@ def publish(path,signals,status,meta,previous_seen=None):
 from hot_quote import select_hint
 
 class Scanner:
-    def __init__(self):
+    def __init__(self,binance_only=False):
+        self.universe=Universe() if binance_only else None
+        self.exchanges=('binance',) if binance_only else tuple(URLS)
+        self.universe_counts={};self.universe_count_at=0
         self.catalogs={};self.shards={};self.tapes={};self.candidates={}
         self.changed=asyncio.Event()
         self.hint=None;self.hint_at=0
@@ -209,6 +214,7 @@ class Scanner:
     def clear(self,exchange,symbols):
         for s in symbols:
             self.tapes.pop((exchange,s),None);self.candidates.pop((exchange,s),None)
+            if self.universe is not None:self.universe.clear(s)
         self.changed.set()
 
     async def stream(self,exchange,symbols,index):
@@ -232,6 +238,12 @@ class Scanner:
                             ack=True;delay=1;self.shards[scope]=(len(symbols),NOW())
                         if not ack:continue
                         now=NOW()
+                        if self.universe is not None:
+                            observation=volume_trade(msg,allowed)
+                            if observation is not None:
+                                vs,vat,vid,vusd=observation
+                                self.universe.record(vs,vat,vid,vusd,now)
+                                if 0<=now-vat<=1500:self.shards[scope]=(len(symbols),now)
                         for s,at,price,usd,sign,event in trade_rows(exchange,msg,allowed):
                             key=(exchange,s)
                             if not 0<=now-at<=1500:
@@ -243,9 +255,15 @@ class Scanner:
                                     self.changed.set()
                                 continue
                             self.shards[scope]=(len(symbols),now)
+                            universe_evidence=None
+                            if self.universe is not None:
+                                day=self.universe.daily(s,now)
+                                if day is None or day<MIN_24H:
+                                    self.tapes.pop(key,None);self.candidates.pop(key,None);continue
+                                universe_evidence=self.universe.evidence(s,now)
                             tape=self.tapes.get(key)
                             if tape is None:tape=self.tapes[key]=Tape(QUALITY)
-                            candidate=tape.push(at,price,usd,sign,event,now,exchange,s)
+                            candidate=tape.push(at,price,usd,sign,event,now,exchange,s,self.universe is None or universe_evidence is not None)
                             if tape.quality_rejection:
                                 self.quality_rejected[tape.quality_rejection]+=1
                                 self.candidates.pop(key,None);self.changed.set()
@@ -253,6 +271,7 @@ class Scanner:
                             if QUALITY and prior and at>=prior['signal_at'] and (1 if prior['direction']=='up' else -1)*(price/prior['price']-1)<-.0004:
                                 self.candidates.pop(key,None);self.quality_rejected['retracing']+=1;self.changed.set()
                             if candidate:
+                                if universe_evidence is not None:candidate['universe']=universe_evidence
                                 self.detected+=1
                                 if 'micro_window' in candidate:self.micro_counts[candidate['micro_window']['window_ms']]+=1
                                 self.candidates[key]=candidate
@@ -293,30 +312,48 @@ class Scanner:
             for t in tasks:t.cancel()
             await asyncio.gather(*tasks,return_exceptions=True)
 
+    async def refresh_universe(self):
+        while True:
+            try:
+                rows=await asyncio.to_thread(get_json,'https://fapi.binance.com/fapi/v1/ticker/24hr')
+                self.universe.update(rows,NOW());self.changed.set()
+            except (OSError,ValueError,TypeError,KeyError,TimeoutError) as exc:
+                self.catalog_errors+=1
+                print(json.dumps(dict(event='universe_refresh_error',error=type(exc).__name__)),flush=True)
+            await asyncio.sleep(15)
+
     def snapshot(self,now):
         for k,s in list(self.candidates.items()):
-            if not live_candidate(s,now):self.candidates.pop(k,None)
+            if not live_candidate(s,now) or (self.universe is not None and self.universe.evidence(k[1],now) is None):self.candidates.pop(k,None)
         ordered=sorted(self.candidates.values(),key=lambda s:(s['scanner_rank'],s['decision_at']),reverse=True)
         signals=ordered[:MAX_SIGNALS]
         # Bound snapshot bytes including the extra quality windows.
         while len(json.dumps(signals,separators=(',',':')).encode())>48000:signals.pop()
-        meta=dict(kind='independent_market_v1',detected=self.detected,overflow=max(0,len(ordered)-MAX_SIGNALS),reconnects=self.reconnects,catalog_errors=self.catalog_errors,stale_events=self.stale_events,exported=len(signals))
+        meta=dict(kind='independent_market_v1',detected=self.detected,overflow=max(0,len(ordered)-len(signals)),reconnects=self.reconnects,catalog_errors=self.catalog_errors,stale_events=self.stale_events,exported=len(signals))
         meta.update(quality_enabled=int(QUALITY),quality_rejected=sum(self.quality_rejected.values()),quality_reasons=self.quality_rejected.copy(),micro_enabled=int(MICRO),micro_100=self.micro_counts[100],micro_250=self.micro_counts[250],micro_500=self.micro_counts[500])
-        for e in URLS:
+        if self.universe is not None:
+            if now-self.universe_count_at>=1000:
+                self.universe_count_at=now
+                tracked=self.universe.minutes
+                self.universe_counts=dict(universe_daily=sum((self.universe.daily(s,now) or 0)>=MIN_24H for s in tracked),universe_eligible=sum(self.universe.evidence(s,now) is not None for s in tracked))
+            meta.update(self.universe_counts,binance_universe=1,universe_ticker_at=self.universe.ticker_at or 0)
+        for e in self.exchanges:
             meta[e+'_catalog']=self.catalogs.get(e,0)
             meta[e+'_subscribed']=sum(n for (exchange,_),(n,at) in self.shards.items() if exchange==e and 0<=now-at<=15000)
             meta[e+'_fresh']=sum(1 for (exchange,_),t in self.tapes.items() if exchange==e and 0<=now-t.last_at<=60000)
         if now-self.hint_at>=800:
             self.hint=select_hint(self.tapes,now);self.hint_at=now
         if self.hint is not None:meta['binance_hot_hint']=self.hint
-        status='ok' if any(meta[e+'_subscribed'] for e in URLS) else 'starting'
+        status='ok' if any(meta[e+'_subscribed'] for e in self.exchanges) else 'starting'
+        if self.universe is not None and (self.universe.ticker_at is None or not 0<=now-self.universe.ticker_at<=TICKER_TTL):status='starting'
         return signals if status=='ok' else [],status,meta
 
 async def main():
-    path=Path(os.getenv('SIGNALS_FILE','/signals/signals.json'));scanner=Scanner()
+    path=Path(os.getenv('SIGNALS_FILE','/signals/signals.json'));scanner=Scanner(BINANCE_ONLY)
     path.parent.mkdir(parents=True,exist_ok=True)
     publish(path,[],'starting',dict(kind='independent_market_v1'))
-    tasks=[asyncio.create_task(scanner.exchange(e)) for e in URLS]
+    tasks=[asyncio.create_task(scanner.exchange(e)) for e in scanner.exchanges]
+    if scanner.universe is not None:tasks.append(asyncio.create_task(scanner.refresh_universe()))
     last=0;previous=None;seen={}
     try:
         while True:

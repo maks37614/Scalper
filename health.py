@@ -30,7 +30,11 @@ def inspect(db_path,signal_path,now=None,integrity=False):
         independent=source.get('kind')=='independent_market_v1'
         checks['bridge']={'status':status if status in allowed else 'unknown','age_ms':a,'signals':len(doc['signals']),'ok':independent and status=='ok' and a is not None and a<=3000 and any(source.get(e+'_subscribed',0)>0 for e in ('binance','bybit'))}
         checks['scanner_coverage']=source
-        checks['scanner_coverage']['complete_subscriptions']=independent and all(source.get(e+'_catalog',0)>0 and source.get(e+'_subscribed',0)==source.get(e+'_catalog',0) for e in ('binance','bybit'))
+        exchanges=('binance',) if source.get('binance_universe')==1 else ('binance','bybit')
+        checks['scanner_coverage']['complete_subscriptions']=independent and all(source.get(e+'_catalog',0)>0 and source.get(e+'_subscribed',0)==source.get(e+'_catalog',0) for e in exchanges)
+        if source.get('binance_universe')==1:
+            ticker_age=age(source.get('universe_ticker_at'),now)
+            checks['bridge']['ok']=checks['bridge']['ok'] and ticker_age is not None and ticker_age<=45000
     except (OSError,ValueError,TypeError):
         checks['bridge']={'ok':False,'status':'unavailable'}
     try:

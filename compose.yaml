@@ -5,6 +5,7 @@ services:
     environment:
       SCALPER_MICRO: "1"
       SCALPER_QUALITY: "1"
+      SCALPER_BINANCE_UNIVERSE: "1"
     restart: unless-stopped
     init: true
     read_only: true
@@ -30,6 +31,7 @@ services:
       SCALPER_STRATEGY: ${SCALPER_STRATEGY:-adaptive}
       SCALPER_REVERSE: "0"
       SCALPER_QUALITY: "1"
+      SCALPER_BINANCE_UNIVERSE: "1"
       SCALPER_REALISTIC_EXECUTION: "1"
       SCALPER_ENTRY_DELAY_MS: ${SCALPER_ENTRY_DELAY_MS:-100}
       SCALPER_EXIT_DELAY_MS: ${SCALPER_EXIT_DELAY_MS:-100}

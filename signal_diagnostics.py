@@ -23,9 +23,10 @@ def sanitize_source(raw):
         out['kind']='independent_market_v1'
         hint=raw.get('binance_hot_hint')
         if isinstance(hint,str) and re.fullmatch(r'[A-Z0-9]{1,32}USDT',hint):out['binance_hot_hint']=hint
-        for k in ('quality_enabled','quality_rejected','detected','overflow','reconnects','catalog_errors','stale_events','micro_enabled','micro_100','micro_250','micro_500','binance_catalog','binance_subscribed','binance_fresh','bybit_catalog','bybit_subscribed','bybit_fresh'):
+        for k in ('binance_universe','universe_daily','universe_eligible','quality_enabled','quality_rejected','detected','overflow','reconnects','catalog_errors','stale_events','micro_enabled','micro_100','micro_250','micro_500','binance_catalog','binance_subscribed','binance_fresh','bybit_catalog','bybit_subscribed','bybit_fresh'):
             v=raw.get(k)
             if type(v) is int and 0<=v<=10**12:out[k]=v
+        if valid_time(raw.get('universe_ticker_at')):out['universe_ticker_at']=raw['universe_ticker_at']
         reasons=raw.get('quality_reasons')
         if isinstance(reasons,dict):
             from impulse_quality import REASONS as quality_reasons
