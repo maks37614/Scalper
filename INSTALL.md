@@ -31,3 +31,6 @@ The separate dashboard listens on 127.0.0.1:8317 on the host. It reads the paper
     curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8317/
 
 For public access create a DNS A record trader pointing to the VPS, configure a separate Nginx virtual host with HTTPS and password authentication. Do not expose port 8317 or the database publicly. See DASHBOARD.md.
+
+## Audit update
+Bridge heartbeat and status are required. Update bridge and containers together using install.sh. The dashboard shows the latest Hunter signal, bridge state, heartbeat and outcomes of actual attempts retained seven days. The history count is not a lifetime signal counter; snapshots may omit events due to Hunter quotas. No retroactive fills. An unconfigured bridge pins its first unique enabled account for the process lifetime; for stable selection across restarts set HUNTER_USER_ID explicitly. Current one-second entry deadline includes connection setup; a warm quote feed is not yet implemented. Bybit unchanged level-1 snapshots refresh liveness only with newer timestamps and consistent prices/sizes. Daily remaining modeled risk caps new positions; gaps can still exceed it. No live orders.

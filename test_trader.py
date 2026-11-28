@@ -1,5 +1,5 @@
 import unittest,tempfile,os
-from trader import eligible,plan,exit_plan,parse_quote,Ledger
+from trader import eligible,plan,plan_checked,exit_plan,parse_quote,Ledger
 from bridge import extract
 N=1800000000000
 S=dict(exchange='binance',symbol='TESTUSDT',direction='up',signal_at=N-200,decision_at=N-100,price=100)
@@ -20,4 +20,18 @@ class Test(unittest.TestCase):
  def test_persistence(self):
   with tempfile.TemporaryDirectory() as d:
    path=os.path.join(d,'x.db');l=Ledger(path);self.assertTrue(l.reserve(S,N));self.assertFalse(l.reserve(S,N));l.open(S,plan(S,Q,1000,N));l.db.close();l=Ledger(path);self.assertFalse(l.can_trade(N));self.assertEqual(l.summary()['unresolved'],1);l.db.close()
+ def test_remaining_budget(self):
+  p=plan(S,Q,1000,N,.1);self.assertIsNotNone(p);r=exit_plan(p,(N+1,p['stop'],p['stop']+.01,100,100,11),N+1);self.assertAlmostEqual(r[2],-.1,places=8)
+  self.assertEqual(plan_checked(S,Q,1000,N,0)[1],'risk_budget')
+ def test_rejection_reasons(self):
+  self.assertEqual(plan_checked(S,(N,99,101,100,100,10),1000,N)[1],'spread')
+  self.assertEqual(plan_checked(S,(N,99.99,100.01,100,.00001,10),1000,N)[1],'entry_depth')
+  self.assertIsNone(parse_quote('binance','TESTUSDT',[]))
+ def test_invalid_bridge(self):
+  e=dict(exchange='binance',marketType='futures',symbol='TESTUSDT',direction='up',turnoverSource='observed_trades',decisionAt=None,activity=dict(stage='impulse',at=N-100,price=100))
+  u=dict(config=dict(enabled=True),history=[e]);self.assertEqual(extract({'x':u}),[])
+ def test_outcome(self):
+  with tempfile.TemporaryDirectory() as d:
+   l=Ledger(os.path.join(d,'db'));l.record(S,'attempt');l.record(S,'spread');self.assertEqual(l.db.execute('SELECT outcome FROM outcomes').fetchall(),[('spread',)]);l.db.close()
 if __name__=='__main__':unittest.main()
+

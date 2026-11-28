@@ -17,11 +17,14 @@ Type=simple
 WorkingDirectory=$ROOT
 EnvironmentFile=-$ROOT/bridge.env
 ExecStart=/usr/bin/python3 $ROOT/bridge.py $SOURCE $ROOT/signals/signals.json
-Restart=on-failure
+Restart=always
 RestartSec=2
 UMask=0077
 NoNewPrivileges=true
 ProtectSystem=strict
+CPUQuota=10%
+MemoryMax=64M
+PrivateTmp=true
 ProtectHome=read-only
 ReadWritePaths=$ROOT/signals
 [Install]
