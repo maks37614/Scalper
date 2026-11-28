@@ -210,11 +210,43 @@ class Scanner:
         self.catalogs={};self.shards={};self.tapes={};self.candidates={};self.entry_tapes={}
         self.changed=asyncio.Event()
         self.hint=None;self.hint_at=0
+        self.stale_log_at={}
         self.quality_rejected={k:0 for k in QUALITY_REASONS};self.detected=0;self.micro_counts={100:0,250:0,500:0};self.stale_events=0;self.reconnects=0;self.catalog_errors=0
+
+    def withdraw(self,key,reason,now,trade_at=None,price=None):
+        prior=self.candidates.pop(key,None)
+        self.entry_tapes.pop(key,None)
+        if prior is not None:
+            # One record per removed candidate, with the same identity as Trader.
+            data=dict(event='candidate_removed',exchange=key[0],symbol=key[1],
+                      direction=prior.get('direction'),signal_at=prior.get('signal_at'),
+                      decision_at=prior.get('decision_at'),at=now,reason=reason)
+            if trade_at is not None:data['trade_at']=trade_at
+            ref=prior.get('price')
+            if price is not None and isinstance(ref,(float,int)) and ref>0:
+                data['signed_move_bps']=(1 if prior.get('direction')=='up' else -1)*10000*(price/ref-1)
+            print(json.dumps(data,allow_nan=False),flush=True)
+            self.changed.set()
+        return prior
+
+    def note_stale(self,scope,symbol,at,now,msg):
+        self.stale_events+=1
+        # Bound diagnostic output to one sample per shard per ten seconds.
+        mono=time.monotonic()
+        if scope in self.stale_log_at and mono-self.stale_log_at[scope]<10:return
+        self.stale_log_at[scope]=mono
+        data=dict(event='scanner_stale_sample',exchange=scope[0],shard=scope[1],
+                  symbol=symbol,at=now,trade_at=at,trade_age_ms=now-at,
+                  reason='future_trade' if at>now else 'late_trade',
+                  stale_total=self.stale_events)
+        publication=msg.get('E')
+        if scope[0]=='binance' and type(publication) is int:
+            data.update(event_age_ms=now-publication,publication_delay_ms=publication-at)
+        print(json.dumps(data),flush=True)
 
     def clear(self,exchange,symbols):
         for s in symbols:
-            self.tapes.pop((exchange,s),None);self.candidates.pop((exchange,s),None);self.entry_tapes.pop((exchange,s),None)
+            self.tapes.pop((exchange,s),None);self.withdraw((exchange,s),'shard_reset',NOW())
             if self.universe is not None:self.universe.clear(s)
         self.changed.set()
 
@@ -248,32 +280,32 @@ class Scanner:
                         for s,at,price,usd,sign,event in trade_rows(exchange,msg,allowed):
                             key=(exchange,s)
                             if not 0<=now-at<=1500:
-                                self.stale_events+=1
+                                self.note_stale(scope,s,at,now,msg)
                                 # A newer skipped trade breaks continuity; do not keep its candidate.
                                 tape=self.tapes.get(key)
                                 if tape is not None and at>tape.last_at:
-                                    self.tapes.pop(key,None);self.candidates.pop(key,None)
-                                    self.changed.set()
+                                    self.tapes.pop(key,None);self.withdraw(key,'stale_trade',now,at,price)
                                 continue
                             self.shards[scope]=(len(symbols),now)
                             universe_evidence=None
                             if self.universe is not None:
                                 day=self.universe.daily(s,now)
                                 if day is None or day<MIN_24H:
-                                    self.tapes.pop(key,None);self.candidates.pop(key,None);continue
+                                    self.tapes.pop(key,None);self.withdraw(key,'daily_volume_unavailable_or_low',now,at,price);continue
                                 universe_evidence=self.universe.evidence(s,now)
                             tape=self.tapes.get(key)
                             if tape is None:tape=self.tapes[key]=Tape(QUALITY)
                             candidate=tape.push(at,price,usd,sign,event,now,exchange,s,self.universe is None or universe_evidence is not None)
                             if tape.quality_rejection:
                                 self.quality_rejected[tape.quality_rejection]+=1
-                                self.candidates.pop(key,None);self.changed.set()
+                                self.withdraw(key,'quality_'+tape.quality_rejection,now,at,price)
                             prior=self.candidates.get(key)
                             if QUALITY and prior and at>=prior['signal_at'] and at==tape.last_at and event==tape.last_id:
                                 withdrawn=still_valid(prior,tape,at,price)
                                 if withdrawn:
-                                    self.candidates.pop(key,None);self.quality_rejected[withdrawn]+=1;self.changed.set()
+                                    self.withdraw(key,withdrawn,now,at,price);self.quality_rejected[withdrawn]+=1
                             if candidate:
+                                if key in self.candidates:self.withdraw(key,'replaced',now,at,price)
                                 if QUALITY and exchange=='binance':self.entry_tapes[key]=CandidateTape(candidate)
                                 if universe_evidence is not None:candidate['universe']=universe_evidence
                                 self.detected+=1
@@ -332,7 +364,8 @@ class Scanner:
 
     def snapshot(self,now):
         for k,s in list(self.candidates.items()):
-            if not live_candidate(s,now) or (self.universe is not None and self.universe.evidence(k[1],now) is None):self.candidates.pop(k,None)
+            if not live_candidate(s,now):self.withdraw(k,'expired',now)
+            elif self.universe is not None and self.universe.evidence(k[1],now) is None:self.withdraw(k,'universe_unavailable_or_low',now)
         for k in list(self.entry_tapes):
             if k not in self.candidates:self.entry_tapes.pop(k,None)
         ordered=sorted(self.candidates.values(),key=lambda s:(s['scanner_rank'],s['decision_at']),reverse=True)

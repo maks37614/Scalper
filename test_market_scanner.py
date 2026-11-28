@@ -1,4 +1,6 @@
 import unittest
+import json
+from unittest.mock import patch
 from market_scanner import Tape,Scanner,catalog_rows,trade_rows
 N=1800000000000
 class Tests(unittest.TestCase):
@@ -45,6 +47,30 @@ class Tests(unittest.TestCase):
         rows,status,meta=s.snapshot(N)
         self.assertEqual((status,len(rows),meta['overflow'],rows[0]['scanner_rank']),('ok',25,5,29))
         self.assertEqual(s.snapshot(N+1001)[0],[])
+    def test_withdraw_logs_identity_and_clears_tape_once(self):
+        s=Scanner();k=('binance','XUSDT')
+        s.candidates[k]=dict(direction='down',signal_at=N,decision_at=N+50,price=100.)
+        s.entry_tapes[k]=object()
+        with patch('builtins.print') as emit:
+            s.withdraw(k,'retracing',N+100,N+90,100.1)
+            s.withdraw(k,'expired',N+200)
+        self.assertEqual(emit.call_count,1)
+        row=json.loads(emit.call_args.args[0])
+        self.assertEqual((row['reason'],row['signal_at'],row['direction']),('retracing',N,'down'))
+        self.assertAlmostEqual(row['signed_move_bps'],-10)
+        self.assertNotIn(k,s.entry_tapes);self.assertNotIn(k,s.candidates)
+    def test_stale_diagnostic_rate_limit_and_timestamp_breakdown(self):
+        s=Scanner()
+        with patch('builtins.print') as emit,patch('market_scanner.time.monotonic',side_effect=[1.,2.,12.]):
+            s.note_stale(('binance',1),'XUSDT',N,N+2000,{'E':N+150})
+            s.note_stale(('binance',1),'XUSDT',N,N+2100,{'E':N+150})
+            s.note_stale(('binance',1),'XUSDT',N+50,N,{'E':N+60})
+        self.assertEqual(s.stale_events,3)
+        self.assertEqual(emit.call_count,2)
+        first,last=[json.loads(c.args[0]) for c in emit.call_args_list]
+        self.assertEqual(first['event_age_ms'],1850)
+        self.assertEqual(first['publication_delay_ms'],150)
+        self.assertEqual(last['reason'],'future_trade')
     def test_disconnected_shard(self):
         s=Scanner();s.candidates['binance','XUSDT']=dict(decision_at=N,scanner_rank=1)
         s.clear('binance',['XUSDT'])
