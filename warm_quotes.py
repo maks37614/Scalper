@@ -40,7 +40,7 @@ class WarmPool:
                 delay=2
                 started=ping_at=time.monotonic()
                 while self.slots.get(e) is ws and ws.state is State.OPEN:
-                    await asyncio.sleep(.2)
+                    await asyncio.sleep(.5)
                     if self.slots.get(e) is not ws: break
                     if e=='bybit' and time.monotonic()-ping_at>=18:
                         # The idle connection has no subscriptions. Application-level heartbeat.

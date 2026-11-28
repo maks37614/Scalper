@@ -81,6 +81,8 @@ class Ledger:
             self.db.execute('DELETE FROM observations WHERE at<?',(now-7*86400000,))
     def observed_outcome(self,s,reason):
         with self.db: self.db.execute('UPDATE observations SET reason=? WHERE id=?',(reason,ident(s)))
+    def missed_if_available(self,s,reason):
+        with self.db: self.db.execute("UPDATE observations SET reason=? WHERE id=? AND reason='available'",(reason,ident(s)))
     def block_reason(self,now):
         if self.db.execute("SELECT 1 FROM trades WHERE reason LIKE 'unresolved%' LIMIT 1").fetchone():return 'unresolved_halt'
         if self.db.execute('SELECT 1 FROM trades WHERE closed IS NULL LIMIT 1').fetchone():return 'position_open'
@@ -205,7 +207,7 @@ def read_signals(now):
 async def main():
     ledger=Ledger(DB);pool=WarmPool();pool.start();task=None
     log('startup',summary=ledger.summary());last_attempt=0.;last_status=0.;last_diag=0.;last_bridge=None
-    seen=set(); initialized=False
+    seen=set(); pending={}; initialized=False
     try:
         while True:
             if task is not None and task.done():
@@ -225,6 +227,12 @@ async def main():
                         reason='expired_before_entry' if not eligible(s,now) else block or 'available'
                         ledger.observe(s,now,reason)
                 seen=keys
+                for s in valid:
+                    if ident(s) not in pending: pending[ident(s)]=s
+            for key,s in list(pending.items()):
+                if not eligible(s,now) or bridge_status!='ok' or key not in seen:
+                    ledger.missed_if_available(s,'expired_without_attempt' if bridge_status=='ok' else 'bridge_unavailable')
+                    pending.pop(key,None)
             if time.monotonic()-last_diag>=2 or bridge_status!=last_bridge:
                 ledger.diagnostics(at=now,bridge_status=bridge_status,bridge_at=bridge_at,history_count=len(signals),fresh_count=len(valid),newest=newest,can_trade=not block and bridge_status=='ok',block_reason=block,quote_ready=pool.ready())
                 last_diag=time.monotonic()
@@ -241,6 +249,9 @@ async def main():
                         ledger.observed_outcome(s,'attempted')
                         ledger.record(s,'attempt')
                         log('signal',symbol=s['symbol'],exchange=s['exchange'],direction=s['direction'],decision_age_ms=now-s['decision_at'])
+                        pending.pop(ident(s),None)
+                        for other in valid:
+                            if ident(other)!=ident(s):ledger.missed_if_available(other,'session_busy')
                         task=asyncio.create_task(session(s,ledger,pool));break
             await asyncio.sleep(.1)
     finally:
