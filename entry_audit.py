@@ -3,6 +3,7 @@ import math
 from impulse_entry import assess_flow
 from impulse_context import at_entry
 from entry_book_context import evaluate as book_context
+from entry_potential import evaluate as cost_hurdle
 
 def positive(x):
     try:
@@ -10,7 +11,7 @@ def positive(x):
     except OverflowError:
         return False
 
-def assess(signal, quote, now, slip=.0005, position=None, book=None):
+def assess(signal, quote, now, slip=.0005, position=None, book=None, fee=.0006):
     if not isinstance(signal,dict) or signal.get('direction') not in ('up','down') or not positive(signal.get('price')):
         return None
     if not isinstance(quote,(tuple,list)) or len(quote)!=6:
@@ -34,7 +35,8 @@ def assess(signal, quote, now, slip=.0005, position=None, book=None):
     age=now-signal['decision_at']
     impulse=assess_flow(signal,mid_move)
     ctx=at_entry(signal,now,mid_move)
-    return dict(impulse=impulse,impulse_context=ctx,book_context=book_context(signal,quote,now,book,ctx),scanner_route=signal.get('scanner_route','legacy'),decision_age_ms=age,activity_age_ms=now-signal['signal_at'],quote_age_ms=now-at,
+    potential=cost_hurdle(sign,price,quote,fee,slip,ctx,position if position is not None and positive(position.get('qty')) else None,book) if 0<=now-at<=1000 and at>=signal['signal_at'] else None
+    return dict(potential=potential,impulse=impulse,impulse_context=ctx,book_context=book_context(signal,quote,now,book,ctx),scanner_route=signal.get('scanner_route','legacy'),decision_age_ms=age,activity_age_ms=now-signal['signal_at'],quote_age_ms=now-at,
                 hunter_delay_ms=signal['decision_at']-signal['signal_at'],
                 signed_entry_bps=signed,mid_move_bps=mid_move,spread_bps=spread,
                 execution_cost_bps=signed-mid_move,
