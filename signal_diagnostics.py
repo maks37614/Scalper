@@ -18,6 +18,11 @@ def sanitize_source(raw):
     for k in ('history_total','exported'):
         v=raw.get(k)
         if type(v) is int and 0<=v<=100000:out[k]=v
+    if raw.get('kind')=='independent_market_v1':
+        out['kind']='independent_market_v1'
+        for k in ('detected','overflow','reconnects','catalog_errors','binance_catalog','binance_subscribed','binance_fresh','bybit_catalog','bybit_subscribed','bybit_fresh'):
+            v=raw.get(k)
+            if type(v) is int and 0<=v<=10**12:out[k]=v
     exclusions=raw.get('excluded')
     if isinstance(exclusions,dict):
         out['excluded']={k:v for k,v in exclusions.items() if k in REASONS and type(v) is int and 0<=v<=25}

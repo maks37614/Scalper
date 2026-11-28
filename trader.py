@@ -415,6 +415,7 @@ def read_snapshot(now):
         at=data.get('bridge_at');status=data.get('bridge_status','unknown')
         if not fresh(at,now,3000):return [],'bridge_stale',at if valid_time(at) else None,{},{}
         meta=sanitize_source(data.get('source'))
+        if meta.get('kind')!='independent_market_v1':return [],'source_error',at,{},{}
         if status!='ok':return [],status if status in ('starting','account_selection_required','account_disabled_or_missing','source_error') else 'bridge_unknown',at,meta,{}
         signals=[s for s in data['signals'][:25] if signal_shape(s)]
         raw_seen=data.get('first_seen')
@@ -442,7 +443,7 @@ async def main():
             if task is not None and task.done():
                 task.result();task=None
             signals,bridge_status,bridge_at,source_meta,bridge_seen=read_snapshot(NOW());now=NOW()
-            valid=sorted((s for s in signals if eligible(s,now)),key=lambda s:s['decision_at'],reverse=True)
+            valid=sorted((s for s in signals if eligible(s,now)),key=lambda s:(s.get('scanner_rank',0) if pos(s.get('scanner_rank')) else 0,s['decision_at']),reverse=True)
             newest=max(signals,key=lambda s:s['decision_at'],default=None)
             block=idle_gate.get(ledger,now,time.monotonic(),bool(valid),task is not None)
             if not block and time.monotonic()-last_attempt<3:block='attempt_cooldown'

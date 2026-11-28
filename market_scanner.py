@@ -1,0 +1,275 @@
+"""Independent public USDT perpetual trade scanner, paper candidates only."""
+import asyncio
+import json
+import math
+import os
+import re
+import tempfile
+import time
+import urllib.request
+from urllib.parse import urlencode
+from collections import deque
+from pathlib import Path
+import websockets
+
+NOW=lambda:int(time.time()*1000)
+SYMBOL=re.compile(r'[A-Z0-9]{1,32}USDT\Z')
+CAP=2048
+SHARD=80
+MAX_SIGNALS=25
+TTL=2500
+MIN_PACE=50000
+MIN_ACCEL=3
+URLS={'binance':'wss://fstream.binance.com/market/ws','bybit':'wss://stream.bybit.com/v5/public/linear'}
+
+def catalog_rows(exchange,rows):
+    if not isinstance(rows,list):raise ValueError('invalid catalog')
+    out=set()
+    for r in rows:
+        if not isinstance(r,dict):continue
+        s=r.get('symbol')
+        if not isinstance(s,str) or not SYMBOL.fullmatch(s):continue
+        if exchange=='binance':
+            ok=r.get('status')=='TRADING' and r.get('contractType')=='PERPETUAL' and r.get('quoteAsset')=='USDT'
+        else:
+            ok=r.get('status')=='Trading' and r.get('contractType')=='LinearPerpetual' and r.get('settleCoin')=='USDT'
+        if ok:out.add(s)
+    return out
+
+def get_json(url):
+    req=urllib.request.Request(url,headers={'User-Agent':'h00k-paper-scanner/1'})
+    with urllib.request.urlopen(req,timeout=8) as response:
+        raw=response.read(4*1024*1024+1)
+    if len(raw)>4*1024*1024:raise ValueError('catalog too large')
+    return json.loads(raw)
+
+def catalog(exchange):
+    if exchange=='binance':
+        out=catalog_rows(exchange,get_json('https://fapi.binance.com/fapi/v1/exchangeInfo')['symbols'])
+    else:
+        out=set();cursor='';seen=set()
+        for _ in range(12):
+            data=get_json('https://api.bybit.com/v5/market/instruments-info?'+urlencode(dict(category='linear',limit=500,cursor=cursor)))
+            if data.get('retCode')!=0:raise ValueError('bybit catalog error')
+            result=data['result'];out.update(catalog_rows(exchange,result['list']))
+            cursor=result.get('nextPageCursor') or ''
+            if not cursor:break
+            if cursor in seen:raise ValueError('repeated cursor')
+            seen.add(cursor)
+        else:raise ValueError('catalog page limit')
+    if not 1<=len(out)<=CAP:raise ValueError('catalog outside capacity')
+    return sorted(out)
+
+def trade_rows(exchange,msg,allowed):
+    """Only actual public trade packets; Binance counts aggregate events."""
+    if not isinstance(msg,dict):return
+    if exchange=='binance':
+        if msg.get('e')!='aggTrade':return
+        raw=[msg]
+    else:
+        if not str(msg.get('topic','')).startswith('publicTrade.') or not isinstance(msg.get('data'),list):return
+        raw=msg['data']
+        if len(raw)>1024:raise ValueError('oversize trade packet')
+    for r in raw:
+        try:
+            s=r['s']
+            if s not in allowed:continue
+            at=r['T'];price=float(r['p'])
+            if exchange=='binance':
+                if type(r.get('m')) is not bool:continue
+                size=float(r.get('nq',r['q']));sign=-1 if r['m'] else 1;event=r['a']
+                if type(event) is not int:continue
+            else:
+                if r.get('S') not in ('Buy','Sell') or r.get('BT') is True or r.get('RPI') is True:continue
+                size=float(r['v']);sign=1 if r['S']=='Buy' else -1;event=r['i']
+                if not isinstance(event,str) or not 1<=len(event)<=100:continue
+            usd=price*size
+            if type(at) is not int or not 0<price<=1e12 or not 0<usd<=1e13 or not math.isfinite(usd):continue
+            yield s,at,price,usd,sign,event
+        except (KeyError,TypeError,ValueError,OverflowError):continue
+
+class Tape:
+    # One bucket per observed second: [second, first, last, low, high, buy, sell, count, last_at].
+    def __init__(self):
+        self.rows=deque(maxlen=61);self.last_at=0;self.last_id=None;self.started=0;self.last_signal=0
+
+    def push(self,at,price,usd,sign,event,now,exchange,symbol):
+        if not 0<=now-at<=1500:return None
+        if exchange=='binance' and self.last_id is not None and event<=self.last_id:return None
+        if event==self.last_id:return None
+        if at<self.last_at:return None
+        if self.last_at and at-self.last_at>10000:
+            self.rows.clear();self.started=0
+        if not self.started:self.started=at
+        self.last_at=at;self.last_id=event
+        second=at//1000;candidate=None
+        if not self.rows or self.rows[-1][0]!=second:
+            # Evaluate completed seconds only; no future trades enter the features.
+            if self.rows and self.rows[-1][0]==second-1:
+                candidate=self.detect(second,now,exchange,symbol)
+            self.rows.append([second,price,price,price,price,0.,0.,0,at])
+        r=self.rows[-1]
+        r[2]=price;r[3]=min(r[3],price);r[4]=max(r[4],price)
+        r[5 if sign==1 else 6]+=usd;r[7]+=1;r[8]=at
+        while self.rows and self.rows[0][0]<second-60:self.rows.popleft()
+        return candidate
+
+    @staticmethod
+    def window(rows):
+        buy=sum(r[5] for r in rows);sell=sum(r[6] for r in rows);usd=buy+sell
+        return dict(usd=usd,events=sum(r[7] for r in rows),deltaPct=100*(buy-sell)/usd,movePct=100*(rows[-1][2]/rows[0][1]-1))
+
+    def detect(self,end,now,exchange,symbol):
+        if now-self.last_signal<15000:return None
+        rows=[r for r in self.rows if end-60<=r[0]<end]
+        if not rows:return None
+        last=rows[-1];at=last[8]
+        if not 0<=now-at<=1500:return None
+        recent=[r for r in rows if r[0]>=end-5]
+        fifteen=[r for r in rows if r[0]>=end-15]
+        prior=[r for r in rows if r[0]<end-15]
+        five=self.window(recent);one=self.window([last])
+        # A large move does not fail simply because it is large.
+        shock=abs(one['movePct'])>=.5 and one['usd']>=5000 and one['events']>=3 and abs(one['deltaPct'])>=20 and one['movePct']*one['deltaPct']>0
+        normal=False;accel=None;long=None
+        if len(recent)>=3 and len(fifteen)>=6 and len(prior)>=12 and end*1000-self.started>=59000:
+            long=self.window(fifteen)
+            base=max(5000.,sum(r[5]+r[6] for r in prior)*60/45)
+            accel=five['usd']*12/base
+            normal=(abs(five['movePct'])>=.12 and abs(five['deltaPct'])>=25 and abs(long['deltaPct'])>=15 and five['movePct']*five['deltaPct']>0 and five['deltaPct']*long['deltaPct']>0 and five['usd']*12>=MIN_PACE and accel>=MIN_ACCEL and five['events']>=5)
+        if not shock and not normal:return None
+        w=one if shock else five
+        direction='up' if w['movePct']>0 else 'down'
+        # Rank only contemporaneous candidates; not a probability of profit.
+        rank=min(1000.,abs(w['movePct'])*100)+min(100.,w['usd']/1000)+abs(w['deltaPct'])/10
+        result=dict(exchange=exchange,symbol=symbol,direction=direction,signal_at=at,decision_at=now,price=last[2],scanner_rank=round(rank,4),scanner_route='shock_1s' if shock else 'flow_5s',source='independent_market_v1')
+        if long is not None:
+            result['flow_windows']={'5':five,'15':long,'60':self.window(rows)}
+        # Same non-overlapping completed 5s ranges as the adaptive stop expects.
+        ranges=[]
+        for start in range(end-60,end-15,5):
+            part=[r for r in rows if start<=r[0]<start+5]
+            if len(part)==5:ranges.append(100*(max(r[4] for r in part)/min(r[3] for r in part)-1))
+        if len(ranges)>=7 and len(recent)==5:
+            ranges.sort()
+            value=dict(baselineWindows=len(ranges),medianRangePct=ranges[math.ceil(len(ranges)*.5)-1],p90RangePct=ranges[math.ceil(len(ranges)*.9)-1],recentRangePct=100*(max(r[4] for r in recent)/min(r[3] for r in recent)-1))
+            if all(0<=v<=100 for k,v in value.items() if k!='baselineWindows'):result['volatility']=value
+        self.last_signal=now
+        return result
+
+def publish(path,signals,status,meta):
+    now=NOW()
+    doc=dict(bridge_at=now,bridge_status=status,source=meta,signals=signals,first_seen={f"{s['exchange']}:{s['symbol']}:{s['direction']}:{s['signal_at']}":s['decision_at'] for s in signals})
+    fd,name=tempfile.mkstemp(dir=path.parent,prefix='.scan-')
+    try:
+        with os.fdopen(fd,'w') as fh:json.dump(doc,fh,allow_nan=False,separators=(',',':'))
+        os.chmod(name,0o644);os.replace(name,path)
+    finally:
+        if os.path.exists(name):os.unlink(name)
+
+class Scanner:
+    def __init__(self):
+        self.catalogs={};self.shards={};self.tapes={};self.candidates={}
+        self.detected=0;self.dropped=0;self.reconnects=0;self.catalog_errors=0
+
+    def clear(self,exchange,symbols):
+        for s in symbols:
+            self.tapes.pop((exchange,s),None);self.candidates.pop((exchange,s),None)
+
+    async def stream(self,exchange,symbols,index):
+        scope=(exchange,index);allowed=set(symbols);delay=1
+        while True:
+            try:
+                async with websockets.connect(URLS[exchange],open_timeout=8,close_timeout=.5,max_queue=32,max_size=1024*1024,ping_interval=15,ping_timeout=10) as ws:
+                    topics=[s.lower()+'@aggTrade' if exchange=='binance' else 'publicTrade.'+s for s in symbols]
+                    req=dict(method='SUBSCRIBE',params=topics,id=1) if exchange=='binance' else dict(op='subscribe',args=topics,req_id='1')
+                    await ws.send(json.dumps(req))
+                    ack=False;ping=time.monotonic();ack_deadline=ping+10
+                    while True:
+                        if not ack and time.monotonic()>=ack_deadline:raise TimeoutError('subscription acknowledgement')
+                        if exchange=='bybit' and time.monotonic()-ping>=18:
+                            await ws.send('{"op":"ping"}');ping=time.monotonic()
+                        raw=await asyncio.wait_for(ws.recv(),timeout=12)
+                        msg=json.loads(raw)
+                        if not isinstance(msg,dict):continue
+                        if msg.get('success') is False or ('code' in msg and 'msg' in msg):raise ValueError('subscription rejected')
+                        if (exchange=='binance' and msg.get('id')==1 and 'result' in msg and msg['result'] is None) or (exchange=='bybit' and msg.get('op')=='subscribe' and msg.get('success') is True):
+                            ack=True;delay=1;self.shards[scope]=(len(symbols),NOW())
+                        if not ack:continue
+                        now=NOW()
+                        for s,at,price,usd,sign,event in trade_rows(exchange,msg,allowed):
+                            if not 0<=now-at<=1500:continue
+                            self.shards[scope]=(len(symbols),now)
+                            key=(exchange,s)
+                            tape=self.tapes.get(key)
+                            if tape is None:tape=self.tapes[key]=Tape()
+                            candidate=tape.push(at,price,usd,sign,event,now,exchange,s)
+                            if candidate:
+                                self.detected+=1
+                                self.candidates[key]=candidate
+                        # Yield even while the websocket queue is continuously full.
+                        await asyncio.sleep(0)
+            except asyncio.CancelledError:raise
+            except (OSError,ValueError,TypeError,TimeoutError,websockets.exceptions.WebSocketException) as exc:
+                self.reconnects+=1
+                print(json.dumps(dict(event='scanner_reconnect',exchange=exchange,shard=index,error=type(exc).__name__)),flush=True)
+            finally:
+                self.shards.pop(scope,None);self.clear(exchange,symbols)
+            await asyncio.sleep(delay);delay=min(30,delay*2)
+
+    async def exchange(self,exchange):
+        tasks=[];previous=None
+        try:
+            while True:
+                try:
+                    symbols=await asyncio.to_thread(catalog,exchange)
+                    if symbols!=previous:
+                        for t in tasks:t.cancel()
+                        await asyncio.gather(*tasks,return_exceptions=True);tasks=[]
+                        previous=symbols;self.catalogs[exchange]=len(symbols)
+                        for i in range(0,len(symbols),SHARD):
+                            tasks.append(asyncio.create_task(self.stream(exchange,symbols[i:i+SHARD],i//SHARD)))
+                            await asyncio.sleep(.15)
+                    await asyncio.sleep(600)
+                except asyncio.CancelledError:raise
+                except (OSError,ValueError,TypeError,KeyError,TimeoutError) as exc:
+                    self.catalog_errors+=1
+                    print(json.dumps(dict(event='scanner_catalog_error',exchange=exchange,error=type(exc).__name__)),flush=True)
+                    await asyncio.sleep(30)
+        finally:
+            for t in tasks:t.cancel()
+            await asyncio.gather(*tasks,return_exceptions=True)
+
+    def snapshot(self,now):
+        for k,s in list(self.candidates.items()):
+            if not 0<=now-s['decision_at']<=TTL:self.candidates.pop(k,None)
+        ordered=sorted(self.candidates.values(),key=lambda s:(s['scanner_rank'],s['decision_at']),reverse=True)
+        signals=ordered[:MAX_SIGNALS]
+        meta=dict(kind='independent_market_v1',detected=self.detected,overflow=max(0,len(ordered)-MAX_SIGNALS),reconnects=self.reconnects,catalog_errors=self.catalog_errors,exported=len(signals))
+        for e in URLS:
+            meta[e+'_catalog']=self.catalogs.get(e,0)
+            meta[e+'_subscribed']=sum(n for (exchange,_),(n,at) in self.shards.items() if exchange==e and 0<=now-at<=15000)
+            meta[e+'_fresh']=sum(1 for (exchange,_),t in self.tapes.items() if exchange==e and 0<=now-t.last_at<=60000)
+        status='ok' if any(meta[e+'_subscribed'] for e in URLS) else 'starting'
+        return signals if status=='ok' else [],status,meta
+
+async def main():
+    path=Path(os.getenv('SIGNALS_FILE','/signals/signals.json'));scanner=Scanner()
+    path.parent.mkdir(parents=True,exist_ok=True)
+    publish(path,[],'starting',dict(kind='independent_market_v1'))
+    tasks=[asyncio.create_task(scanner.exchange(e)) for e in URLS]
+    last=0;previous=None
+    try:
+        while True:
+            signals,status,meta=scanner.snapshot(NOW())
+            signature=(status,tuple((s['exchange'],s['symbol'],s['signal_at']) for s in signals))
+            if signature!=previous or time.monotonic()-last>=.8:
+                publish(path,signals,status,meta);previous=signature;last=time.monotonic()
+            await asyncio.sleep(.1)
+            for task in tasks:
+                if task.done():task.result();raise RuntimeError('exchange task stopped')
+    finally:
+        for task in tasks:task.cancel()
+        await asyncio.gather(*tasks,return_exceptions=True)
+
+if __name__=='__main__':asyncio.run(main())

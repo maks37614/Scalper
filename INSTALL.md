@@ -1,3 +1,23 @@
+# Independent scanner installation (current architecture)
+
+Paper trading only. No Hunter volume, user account, Telegram, API keys or site changes are required. Existing /data ledger is preserved. Stop/restart only when no main simulated position is open; restarting during an open position can cause an unresolved halt.
+
+    cd /home/ubuntu/trader
+    git pull --ff-only origin main
+    bash verify.sh
+    bash install.sh
+    docker compose -p h00k-impulse-trader ps
+    docker compose -p h00k-impulse-trader logs --tail=80 scanner
+    docker compose -p h00k-impulse-trader exec -T trader python /app/health.py --integrity
+
+The installer builds before replacing containers and disables the old host Hunter bridge after Compose starts. It retains old host signal files without reading them. Scanner writes a dedicated named volume; trader mounts it read-only. Existing ledger and dashboard URL stay unchanged. Never use down -v unless intentionally deleting data.
+
+All active USDT perpetual instruments from Binance exchangeInfo and paginated Bybit linear instruments are requested in groups of 80. A defensive limit of 2048 instruments per exchange fails closed rather than silently truncating. Catalog refresh every 10 minutes. Binance aggregate trades and Bybit public trades are parsed into bounded one-second buckets, excluding RPI/block where identified. Ordinary route: completed 5s move >=0.12%, directional delta >=25%, 15s delta >=15%, 50k USD/min equivalent turnover, 3x baseline, 5 events, sufficient 60s coverage. Shock route: completed 1s move >=0.5%, 5000 USD turnover, 3 trade events, aligned delta >=20%; no upper price-move cap or normal baseline requirement. These are experimental thresholds, not a complete impulse definition or profit predictor. The detector evaluates at the next observed second; quiet symbols, missing packets, CPU throttling and gaps can cause missed signals. One candidate per instrument per 15s, up to 25 ranked live candidates per snapshot; no hourly/daily notification quota. Entry still requires the original fresh quote, risk, spread, deviation, volatility (adaptive only), cooldown and single-position rules. No real orders.
+
+Scanner resource limits: 0.75 CPU, 256 MiB. This is additional to existing trader/dashboard. Dashboard reports catalog, active subscribed groups, symbols with trades in last 60s, detected count, currently omitted candidates and reconnect/catalog failures. Subscription counts do not prove every tick was captured. Partial feed availability permits candidates on remaining sources; actual full-market capacity and latency must be measured on VPS. Existing Hunter/Telegram settings do not affect scanner. Legacy Bridge scripts are retained only for historical reference and tests.
+
+## Historical development notes (older installation instructions below are superseded)
+
 # Installation on the existing h00k VPS
 
 Paper trading only; do not enter exchange API keys. Requires existing Docker Compose, systemd, Python 3 and Hunter data volume h00k_app_data. Run as root. Existing h00k.top code and containers are not changed.
