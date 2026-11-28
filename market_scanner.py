@@ -200,7 +200,7 @@ def publish(path,signals,status,meta,previous_seen=None):
         if os.path.exists(name):os.unlink(name)
     return seen
 
-from hot_quote import select_hint
+from hot_quote import select_hints
 
 class Scanner:
     def __init__(self,binance_only=False):
@@ -209,7 +209,7 @@ class Scanner:
         self.universe_counts={};self.universe_count_at=0
         self.catalogs={};self.shards={};self.tapes={};self.candidates={};self.entry_tapes={}
         self.changed=asyncio.Event()
-        self.hint=None;self.hint_at=0
+        self.hints=[];self.hint_at=0
         self.stale_log_at={}
         self.quality_rejected={k:0 for k in QUALITY_REASONS};self.detected=0;self.micro_counts={100:0,250:0,500:0};self.stale_events=0;self.reconnects=0;self.catalog_errors=0
 
@@ -385,8 +385,10 @@ class Scanner:
             meta[e+'_subscribed']=sum(n for (exchange,_),(n,at) in self.shards.items() if exchange==e and 0<=now-at<=15000)
             meta[e+'_fresh']=sum(1 for (exchange,_),t in self.tapes.items() if exchange==e and 0<=now-t.last_at<=60000)
         if now-self.hint_at>=800:
-            self.hint=select_hint(self.tapes,now);self.hint_at=now
-        if self.hint is not None:meta['binance_hot_hint']=self.hint
+            allowed=(lambda s:self.universe.evidence(s,now) is not None) if self.universe is not None else None
+            self.hints=select_hints(self.tapes,now,allowed);self.hint_at=now
+        meta['binance_hot_hints']=self.hints
+        if self.hints:meta['binance_hot_hint']=self.hints[0]
         status='ok' if any(meta[e+'_subscribed'] for e in self.exchanges) else 'starting'
         if self.universe is not None and (self.universe.ticker_at is None or not 0<=now-self.universe.ticker_at<=TICKER_TTL):status='starting'
         return signals if status=='ok' else [],status,meta

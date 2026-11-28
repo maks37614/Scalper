@@ -571,7 +571,7 @@ async def main():
             if task is not None and task.done():
                 task.result();task=None
             signals,bridge_status,bridge_at,source_meta,bridge_seen=read_snapshot(NOW());now=NOW()
-            pool.update_hot(source_meta.get('binance_hot_hint') if bridge_status=='ok' else None)
+            pool.update_hot(source_meta.get('binance_hot_hints',source_meta.get('binance_hot_hint')) if bridge_status=='ok' else None)
             valid=sorted((s for s in signals if eligible(s,now)),key=lambda s:(s.get('scanner_rank',0) if pos(s.get('scanner_rank')) else 0,s['decision_at']),reverse=True)
             newest=max(signals,key=lambda s:s['decision_at'],default=None)
             block=idle_gate.get(ledger,now,time.monotonic(),bool(valid),task is not None)
@@ -595,7 +595,7 @@ async def main():
                     ledger.missed_if_available(s,'expired_without_attempt' if bridge_status=='ok' else 'bridge_unavailable')
                     pending.pop(key,None)
             if time.monotonic()-last_diag>=2 or bridge_status!=last_bridge:
-                ledger.diagnostics(at=now,strategy=STRATEGY_LABEL,reverse=REVERSE,depth=DEPTH,shadow=SHADOW and not REVERSE and not EXECUTION,risk_shadow=RISK_SHADOW and not REVERSE and not EXECUTION,replay=REPLAY,flow_exit=FLOW_EXIT and STRATEGY=='adaptive' and not REVERSE,bridge_status=bridge_status,bridge_at=bridge_at,source=source_meta,history_count=len(signals),fresh_count=len(valid),newest=newest,can_trade=not block and bridge_status=='ok',block_reason=block,quote_ready=pool.ready(),execution_rules=rules_ready,execution_enabled=EXECUTION,execution_fees=FEES if EXECUTION else {},execution_entry_delay_ms=ENTRY_DELAY if EXECUTION else None,execution_exit_delay_ms=EXIT_DELAY if EXECUTION else None)
+                ledger.diagnostics(at=now,strategy=STRATEGY_LABEL,reverse=REVERSE,depth=DEPTH,shadow=SHADOW and not REVERSE and not EXECUTION,risk_shadow=RISK_SHADOW and not REVERSE and not EXECUTION,replay=REPLAY,flow_exit=FLOW_EXIT and STRATEGY=='adaptive' and not REVERSE,bridge_status=bridge_status,bridge_at=bridge_at,source=source_meta,history_count=len(signals),fresh_count=len(valid),newest=newest,can_trade=not block and bridge_status=='ok',block_reason=block,quote_ready=pool.ready(),hot_ready=pool.hot_ready(),execution_rules=rules_ready,execution_enabled=EXECUTION,execution_fees=FEES if EXECUTION else {},execution_entry_delay_ms=ENTRY_DELAY if EXECUTION else None,execution_exit_delay_ms=EXIT_DELAY if EXECUTION else None)
                 last_diag=time.monotonic()
                 if bridge_status!=last_bridge:log('bridge',status=bridge_status);last_bridge=bridge_status
             if time.monotonic()-last_status>=60:

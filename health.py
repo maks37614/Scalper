@@ -60,6 +60,8 @@ def inspect(db_path,signal_path,now=None,integrity=False):
             if reason in ('session_busy','unresolved_halt','position_open','daily_risk_halt','daily_risk_floor','recovery_day_halt','cooldown','attempt_cooldown','execution_rules_missing'):checks['trader']['block_reason']=reason
             ready=runtime.get('quote_ready')
             checks['warm_sockets']={e:bool(isinstance(ready,dict) and ready.get(e) is True and checks['trader']['ok']) for e in ('binance','bybit')}
+            hot=runtime.get('hot_ready')
+            if isinstance(hot,list):checks['hot_ready_symbols']=hot[:4] if checks['trader']['ok'] else []
             if runtime.get('execution_enabled') is True:
                 loaded=runtime.get('execution_rules') or {}
                 checks['execution_rules']={e:loaded.get(e,0) for e in ('binance','bybit')}

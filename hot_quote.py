@@ -1,15 +1,20 @@
-"""One pre-subscribed Binance public socket; exclusive handoff to paper session."""
+"""Bounded pre-subscribed Binance public sockets; exclusive handoff to paper session."""
 import asyncio
 import json
+import re
 import time
 from websockets.protocol import State
 from quote_entry import close_socket
 
 
-def select_hint(tapes,now):
-    best=None
+HOT_LIMIT=4
+SYMBOL=re.compile(r'[A-Z0-9]{1,32}USDT\Z')
+
+def select_hints(tapes,now,eligible=None,limit=HOT_LIMIT):
+    ranked=[]
     for (exchange,symbol),tape in tapes.items():
         if exchange!='binance' or not 0<=now-tape.last_at<=1000:continue
+        if eligible is not None and not eligible(symbol):continue
         rows=[r for r in list(tape.rows)[-3:] if now//1000-2<=r[0]<=now//1000]
         if not rows:continue
         usd=sum(r[5]+r[6] for r in rows)
@@ -17,10 +22,14 @@ def select_hint(tapes,now):
         if usd<2000 or count<3:continue
         move=abs(rows[-1][2]/rows[0][1]-1)*100
         if move<.04 and usd<10000:continue
-        score=min(100.,usd/1000)+min(100.,move*100)
-        item=(score,tape.last_at,symbol)
-        if best is None or item>best:best=item
-    return best[2] if best else None
+        # Favor observed price activity over habitual large turnover.
+        score=min(100.,usd/2000)+2*min(100.,move*100)
+        ranked.append((score,tape.last_at,symbol))
+    return [r[2] for r in sorted(ranked,reverse=True)[:max(0,min(HOT_LIMIT,limit))]]
+
+def select_hint(tapes,now):
+    hints=select_hints(tapes,now,limit=1)
+    return hints[0] if hints else None
 
 
 class HotQuote:
@@ -88,3 +97,43 @@ class HotQuote:
         if self.task is not None:
             self.task.cancel()
             await asyncio.gather(self.task,return_exceptions=True)
+
+
+class HotPool:
+    """Keep independent readers bounded; never share a leased socket."""
+    def __init__(self,connector,depth=False,limit=HOT_LIMIT):
+        self.connector=connector;self.depth=depth
+        self.limit=max(1,min(HOT_LIMIT,limit));self.slots={}
+        self.closed=False
+
+    def update(self,symbols):
+        if self.closed:return
+        if isinstance(symbols,str):symbols=[symbols]
+        if not isinstance(symbols,(list,tuple)):symbols=[]
+        desired=list(dict.fromkeys(s for s in symbols if isinstance(s,str) and SYMBOL.fullmatch(s)))[:self.limit]
+        now=time.monotonic()
+        # Retain a healthy subscription for at least ten seconds to avoid churn.
+        # A completed reader is retired immediately when no longer desired.
+        for s,h in list(self.slots.items()):
+            if s not in desired and h.task is not None and not h.task.done():
+                if now-h.changed_at>=10:h.task.cancel()
+            if s not in desired and (h.task is None or h.task.done()):
+                self.slots.pop(s,None)
+        # A cancelled reader still occupies a slot until its close completes.
+        for s in desired:
+            if s in self.slots:self.slots[s].update(s)
+            elif len(self.slots)<self.limit:
+                h=HotQuote(self.connector,self.depth);self.slots[s]=h;h.update(s)
+
+    def ready_symbols(self):
+        return sorted(s for s,h in self.slots.items() if h.ready())
+
+    async def take(self,symbol):
+        h=self.slots.get(symbol)
+        if h is None:return None
+        return await h.take(symbol)
+
+    async def stop(self):
+        self.closed=True
+        await asyncio.gather(*(h.stop() for h in self.slots.values()))
+        self.slots.clear()

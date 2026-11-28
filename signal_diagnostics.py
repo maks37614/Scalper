@@ -21,6 +21,9 @@ def sanitize_source(raw):
         if type(v) is int and 0<=v<=100000:out[k]=v
     if raw.get('kind')=='independent_market_v1':
         out['kind']='independent_market_v1'
+        hints=raw.get('binance_hot_hints')
+        if isinstance(hints,list):
+            out['binance_hot_hints']=list(dict.fromkeys(s for s in hints[:4] if isinstance(s,str) and re.fullmatch(r'[A-Z0-9]{1,32}USDT',s)))
         hint=raw.get('binance_hot_hint')
         if isinstance(hint,str) and re.fullmatch(r'[A-Z0-9]{1,32}USDT',hint):out['binance_hot_hint']=hint
         for k in ('binance_universe','universe_daily','universe_eligible','quality_enabled','quality_rejected','detected','overflow','reconnects','catalog_errors','stale_events','micro_enabled','micro_100','micro_250','micro_500','binance_catalog','binance_subscribed','binance_fresh','bybit_catalog','bybit_subscribed','bybit_fresh'):

@@ -4,7 +4,7 @@ import unittest
 from collections import deque
 from types import SimpleNamespace
 from websockets.protocol import State
-from hot_quote import HotQuote,select_hint
+from hot_quote import HotQuote,HotPool,select_hint,select_hints
 from quote_entry import acquire
 
 class Socket:
@@ -57,6 +57,37 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         result=await acquire('binance','XUSDT',Pool(),time.monotonic()+1,connect,lambda *a:{},lambda m,r:m.get('quote'),bool)
         self.assertEqual(result,(ws,1,'hot'));self.assertEqual(ws.sent,0)
         await task;await h.stop();await ws.close()
+    async def test_pool_bound_and_independent_handoff(self):
+        sockets={}
+        async def connect(url,*args):
+            symbol=url.split('/')[-1].split('@')[0].upper()
+            ws=Socket();sockets[symbol]=ws
+            await ws.queue.put('{"e":"bookTicker","s":"'+symbol+'"}')
+            return ws
+        pool=HotPool(connect)
+        pool.update(['AUSDT','BUSDT','CUSDT','DUSDT','EUSDT'])
+        try:
+            for _ in range(100):
+                if len(pool.ready_symbols())==4:break
+                await asyncio.sleep(.001)
+            self.assertEqual(pool.ready_symbols(),['AUSDT','BUSDT','CUSDT','DUSDT'])
+            self.assertIs(await pool.take('BUSDT'),sockets['BUSDT'])
+            self.assertFalse(sockets['BUSDT'].reader)
+            self.assertIsNone(await pool.take('BUSDT'))
+            self.assertEqual(pool.ready_symbols(),['AUSDT','CUSDT','DUSDT'])
+            pool.update(['EUSDT','FUSDT','GUSDT','HUSDT'])
+            self.assertLessEqual(len(pool.slots),4)
+        finally:await pool.stop()
+        self.assertFalse(sockets['BUSDT'].closed)
+        self.assertTrue(sockets['AUSDT'].closed)
+        await sockets['BUSDT'].close()
+    def test_eligible_hint_ranking(self):
+        now=1800000000000
+        def tape(usd,move):
+            return SimpleNamespace(last_at=now,rows=deque([[now//1000,100,100+move,100,100+move,usd,0,4,now]]))
+        tapes={('binance','BTCUSDT'):tape(1000000,.01),('binance','XUSDT'):tape(5000,.5)}
+        self.assertEqual(select_hints(tapes,now,lambda s:s!='BTCUSDT'),['XUSDT'])
+        self.assertEqual(select_hints(tapes,now,limit=1),['XUSDT'])
     def test_hint(self):
         now=1800000000000
         def tape(at,usd):return SimpleNamespace(last_at=at,rows=deque([[now//1000,100,100.1,100,100.1,usd,0,4,at]]))

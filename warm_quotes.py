@@ -1,10 +1,10 @@
-"""At most one idle public socket per exchange. No market-wide subscriptions."""
+"""One idle socket per exchange plus bounded Binance pre-subscriptions."""
 import asyncio
 import json
 import time
 import websockets
 from websockets.protocol import State
-from hot_quote import HotQuote
+from hot_quote import HotPool
 
 URLS = {'binance':'wss://fstream.binance.com/public/ws',
         'bybit':'wss://stream.bybit.com/v5/public/linear'}
@@ -21,7 +21,7 @@ async def connect(url, timeout=3):
 class WarmPool:
     def __init__(self,depth=False,exchanges=None):
         self.exchanges=tuple(URLS) if exchanges is None else tuple(exchanges)
-        self.hot=HotQuote(connect,depth)
+        self.hot=HotPool(connect,depth)
         self.slots = {}
         self.tasks = []
         self.wake = {e:asyncio.Event() for e in URLS}
@@ -29,7 +29,8 @@ class WarmPool:
         self.tasks = [asyncio.create_task(self.maintain(e)) for e in self.exchanges]
     def ready(self):
         return {e:e in self.slots and self.slots[e].state is State.OPEN for e in URLS}
-    def update_hot(self,symbol):self.hot.update(symbol)
+    def update_hot(self,symbols):self.hot.update(symbols)
+    def hot_ready(self):return self.hot.ready_symbols()
     async def take_hot(self,e,symbol):
         return await self.hot.take(symbol) if e=='binance' else None
     def take(self,e):
