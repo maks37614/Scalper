@@ -1,7 +1,7 @@
 FROM python:3.13-slim
 WORKDIR /app
 RUN pip install --no-cache-dir websockets==16.0
-COPY trader.py report.py dashboard.py warm_quotes.py strategy.py trade_flow.py depth_book.py /app/
+COPY trader.py report.py dashboard.py warm_quotes.py strategy.py trade_flow.py depth_book.py liquidity.py /app/
 RUN mkdir -p /data && chown 65532:65532 /data
 USER 65532:65532
 CMD ["python","-u","trader.py"]
