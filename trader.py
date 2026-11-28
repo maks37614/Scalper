@@ -38,7 +38,7 @@ EXIT_DELAY=setting('SCALPER_EXIT_DELAY_MS',100,0,1000)
 IOC_TOLERANCE=setting('SCALPER_IOC_TOLERANCE_BPS',50,1,1000)/10000
 FEES={e:setting('SCALPER_'+e.upper()+'_TAKER_FEE',FEE,0,.01) for e in (('binance',) if BINANCE_ONLY else ('binance','bybit'))}
 RULES=RuleCache()
-STRATEGY_LABEL=('quality_exec_'+STRATEGY if EXECUTION else 'quality_'+STRATEGY) if QUALITY else ('reverse_exec_net30_30_'+STRATEGY if EXECUTION else 'reverse_market_net30_30_'+STRATEGY if REVERSE else STRATEGY)
+STRATEGY_LABEL=('quality_exec_corridor_'+STRATEGY if EXECUTION else 'quality_corridor_'+STRATEGY) if QUALITY else ('reverse_exec_net30_30_'+STRATEGY if EXECUTION else 'reverse_market_net30_30_'+STRATEGY if REVERSE else STRATEGY)
 FLOW_EXIT=os.getenv('SCALPER_FLOW_EXIT','0')=='1'
 DEPTH=os.getenv('SCALPER_DEPTH','0')=='1'
 SHADOW=os.getenv('SCALPER_SHADOW','1')=='1'

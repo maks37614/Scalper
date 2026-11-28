@@ -2,7 +2,7 @@
 import math
 from statistics import median
 from entry_potential import evaluate as potential
-from entry_book_context import evaluate as book_context
+from entry_book_context import evaluate as book_context, corridor
 
 VERSION=1
 REASONS=('history','weak_move','weak_delta','weak_pace','micro_missing','micro_stall','opposite_flow','retracing','weakening','inefficient','late_chase','live_flow','extended_impulse','quote_reversal','book_missing','opposing_wall','exit_depth','below_cost','bad_evidence')
@@ -172,5 +172,8 @@ def entry_gate(signal,q,now,position,fee,slip,book,ioc_exit=None,require_ioc=Fal
     hurdle=cost['full_size_hurdle_bps']
     evidence['past_progress_bps']=progress*100
     if progress*100<1.05*hurdle:return reject('quality_below_cost')
+    path=corridor(book,q,sign,windows,hurdle)
+    evidence['corridor']=path
+    if path['label']=='opposing_barrier':return reject('quality_opposing_barrier')
     evidence.update(accepted=True,reason='accepted')
     return None,evidence

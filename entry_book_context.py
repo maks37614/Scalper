@@ -38,3 +38,31 @@ def evaluate(signal,quote,now,book=None,context=None):
     out['recent_directional_usd']=directional
     if directional>=max(10000.,.5*wall[1]):out['label']='stall_with_wall'
     return out
+
+
+def corridor(book,quote,sign,windows,hurdle):
+    """Displayed opposing turnover vs observed aggressive flow; not a forecast."""
+    mid=(quote[1]+quote[2])/2
+    side=book.side(sign==1);support=book.side(sign==-1)
+    def directional(w):
+        if not isinstance(w,dict):return 0.
+        usd,delta=w.get('usd'),w.get('delta')
+        if not all(type(v) in (int,float) and math.isfinite(v) for v in (usd,delta)) or usd<=0 or not -100<=delta<=100:return 0.
+        return usd*(1+delta/100)/2
+    pace=max(2*directional(windows.get('500')),directional(windows.get('1000')))
+    horizon=min(50.,max(10.,hurdle+10.))
+    ahead=[(sign*(p/mid-1)*10000,p*q) for p,q in side]
+    behind=[(-sign*(p/mid-1)*10000,p*q) for p,q in support]
+    extent=max((d for d,_ in ahead),default=0.)
+    def band(levels,distance):return math.fsum(v for d,v in levels if 0<=d<=distance+1e-9)
+    near=band(ahead,10);total=band(ahead,horizon)
+    near_ratio=near/pace if pace>0 else None
+    path_ratio=total/pace if pace>0 else None
+    label='observed_not_blocked' if extent>=horizon-1e-9 else 'limited_coverage'
+    if pace<=0:label='flow_unavailable'
+    elif (near>=20000 and near_ratio>=2) or (total>=20000 and path_ratio>=4):label='opposing_barrier'
+    return dict(label=label,coverage='full_band' if extent>=horizon-1e-9 else 'partial_band',
+                visible_extent_bps=extent,horizon_bps=horizon,opposing_10bps_usd=near,
+                opposing_25bps_usd=band(ahead,25),opposing_50bps_usd=band(ahead,50),
+                opposing_horizon_usd=total,support_10bps_usd=band(behind,10),
+                aggressive_usd_per_second=pace,near_flow_ratio=near_ratio,path_flow_ratio=path_ratio)

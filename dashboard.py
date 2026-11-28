@@ -422,6 +422,9 @@ def render_trade(trade_id):
             details.extend([('Фільтр імпульсу',quality.get('reason','—')),('Рух імпульсу %',number(quality.get('progress_pct'),4)),('Мінімальний рух %',number(quality.get('move_floor_pct'),4)),('Delta імпульсу %',number(quality.get('delta_pct'))),('Прискорення від бази',number(quality.get('pace_ratio')))])
             phase=quality.get('phase') or {}
             details.extend([('Фаза імпульсу',phase.get('label','—')),('Попередній рух за 10с %',number(phase.get('prior_move_pct'),4)),('Попередня Delta %',number(phase.get('prior_delta_pct'))),('Рух 500мс / попередні 500мс',number(phase.get('progress_ratio')))])
+            path=((entry_evidence.get('quality') or {}).get('entry') or {}).get('corridor') or {}
+            if path:
+                details.extend([('Опір стакана',path.get('label','—')),('Покриття стакана',path.get('coverage','—')),('Видима глибина bps',number(path.get('visible_extent_bps'))),('Горизонт перевірки bps',number(path.get('horizon_bps'))),('Опір 0,10% USDT',money(path.get('opposing_10bps_usd'))),('Опір 0,25% USDT',money(path.get('opposing_25bps_usd'))),('Опір 0,50% USDT',money(path.get('opposing_50bps_usd'))),('Спрямований потік USDT/с',money(path.get('aggressive_usd_per_second'))),('Опір / потік',number(path.get('path_flow_ratio')))])
         if p.get('reverse_net_levels'):
             trigger=depth_data.get('net_trigger') or {}
             details.extend([('Ціль чистого PnL %','+0,30'),('Стоп чистого PnL %','−0,30'),('SL / TP','Орієнтовні котирування; рішення за чистим PnL'),('PnL на момент сигналу виходу %',number(trigger.get('net_pct'),4)),('Джерело оцінки виходу',trigger.get('source','—'))])
