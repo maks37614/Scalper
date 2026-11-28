@@ -14,9 +14,11 @@ from signal_diagnostics import sanitize_source, timings, key as signal_key, vali
 from quote_entry import acquire, close_socket
 from recovery import init as init_recovery, state as recovery_state
 from risk_shadow import RiskShadow
+from polling import SnapshotCache, IdleGate
 
 NOW=lambda:int(time.time()*1000)
 SIGNALS=Path(os.getenv('SIGNALS_FILE','/signals/signals.json'))
+SIGNAL_CACHE=SnapshotCache()
 DB=os.getenv('TRADER_DB','/data/trader.sqlite3')
 FEE=.0006; SLIP=.0005; STOP=.003; TARGET=.009; RISK=.0025; INITIAL=1000.; MAX_HOLD=15000
 STRATEGY=os.getenv('SCALPER_STRATEGY','fixed')
@@ -144,7 +146,7 @@ class Ledger:
             self.db.execute("UPDATE shadow_results SET reason='unresolved_restart' WHERE reason IS NULL")
             now=NOW()
             # Repair legacy interrupted transactions and keep the outcome consistent with the trade.
-            for key,raw,reason,closed in self.db.execute("SELECT id,signal,reason,closed FROM trades WHERE closed IS NULL OR id NOT IN (SELECT id FROM outcomes) OR reason != (SELECT outcome FROM outcomes WHERE outcomes.id=trades.id)").fetchall():
+            for key,raw,reason,closed in self.db.execute("SELECT id,signal,reason,closed FROM trades WHERE (closed IS NULL OR closed>=?) AND (closed IS NULL OR NOT EXISTS (SELECT 1 FROM outcomes WHERE outcomes.id=trades.id) OR reason != (SELECT outcome FROM outcomes WHERE outcomes.id=trades.id))",(now-7*86400000,)).fetchall():
                 # Only reconcile recent rows to avoid resurrecting the retention window.
                 if closed is not None and closed < now-7*86400000: continue
                 s=json.loads(raw)
@@ -185,7 +187,7 @@ class Ledger:
             self._entry_metrics(s,evidence)
             cutoff=NOW()-7*86400000
             self.db.execute('DELETE FROM outcomes WHERE at<?',(cutoff,))
-            self.db.execute('DELETE FROM entry_metrics WHERE at<? AND id NOT IN (SELECT id FROM trades)',(cutoff,))
+            self.db.execute('DELETE FROM entry_metrics WHERE at<? AND NOT EXISTS (SELECT 1 FROM trades WHERE trades.id=entry_metrics.id)',(cutoff,))
     def diagnostics(self,**data):
         with self.db:
             self.db.execute('INSERT OR REPLACE INTO diagnostics VALUES (?,?)',('runtime',json.dumps(data,allow_nan=False)))
@@ -394,10 +396,7 @@ async def session(s,ledger,pool=None):
 
 def read_snapshot(now):
     try:
-        with SIGNALS.open('rb') as fh:
-            raw=fh.read(65537)
-        if len(raw)>65536:raise ValueError('oversize')
-        data=json.loads(raw)
+        data=SIGNAL_CACHE.read(SIGNALS)
         if not isinstance(data,dict) or not isinstance(data.get('signals'),list):raise ValueError('invalid signals')
         now=NOW()
         at=data.get('bridge_at');status=data.get('bridge_status','unknown')
@@ -424,7 +423,7 @@ async def main():
     loop=asyncio.get_running_loop()
     for sig in (signal.SIGTERM,signal.SIGINT):loop.add_signal_handler(sig,stop.set)
     log('startup',strategy=STRATEGY,depth=DEPTH,shadow=SHADOW,risk_shadow=RISK_SHADOW,replay=REPLAY,flow_exit=FLOW_EXIT and STRATEGY=='adaptive',summary=ledger.summary());last_attempt=0.;last_status=0.;last_diag=0.;last_bridge=None
-    seen=set(); pending={}; initialized=False
+    seen=set(); pending={}; initialized=False; idle_gate=IdleGate()
     try:
         while not stop.is_set():
             if task is not None and task.done():
@@ -432,7 +431,7 @@ async def main():
             signals,bridge_status,bridge_at,source_meta,bridge_seen=read_snapshot(NOW());now=NOW()
             valid=sorted((s for s in signals if eligible(s,now)),key=lambda s:s['decision_at'],reverse=True)
             newest=max(signals,key=lambda s:s['decision_at'],default=None)
-            block='session_busy' if task is not None else ledger.block_reason(now)
+            block=idle_gate.get(ledger,now,time.monotonic(),bool(valid),task is not None)
             if not block and time.monotonic()-last_attempt<3:block='attempt_cooldown'
             if bridge_status=='ok':
                 keys={ident(s) for s in signals}

@@ -19,3 +19,6 @@
 !quote_entry.py
 !recovery.py
 !risk_shadow.py
+!polling.py
+!bridge.py
+!test_*.py
