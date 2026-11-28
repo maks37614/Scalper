@@ -10,7 +10,8 @@ def sample(sign=1,weak=False,opposite=False):
     rows=[]
     for t in range(E-60,E):
         p=100+sign*max(0,t-(E-6))*.06
-        rows.append([t,p,p+sign*.03,min(p,p+sign*.03),max(p,p+sign*.03),3000 if sign==1 else 500,500 if sign==1 else 3000,8,t*1000+950])
+        buy,sell=(3000,500) if t>=E-6 else (300,50)
+        rows.append([t,p,p+sign*.03,min(p,p+sign*.03),max(p,p+sign*.03),buy if sign==1 else sell,sell if sign==1 else buy,8,t*1000+950])
     micro=[]
     for i in range(20):
         p=100+sign*(i*.004 if not opposite else (.08 if i<10 else .08-(i-10)*.008))
@@ -35,6 +36,15 @@ class Tests(unittest.TestCase):
     def test_opposite(self):
         s,r,m=sample(opposite=True)
         self.assertEqual(assess(s,r,m,N,s['price'])[0]['reason'],'opposite_flow')
+    def test_fast_routes_and_relative_pace(self):
+        s,r,m=sample();s.update(scanner_route='shock_1s',shock_window=dict(usd=5000,movePct=.6,deltaPct=70))
+        self.assertTrue(assess(s,r,m,N,s['price'])[0]['accepted'])
+        s['shock_window']['usd']=500
+        self.assertEqual(assess(s,r,m,N,s['price'])[0]['reason'],'weak_pace')
+        s.update(scanner_route='micro_500ms',micro_window=dict(usd=5000,movePct=.35,deltaPct=70,window_ms=500))
+        q,v=assess(s,r,m,N,s['price']);self.assertTrue(q['accepted']);self.assertIsNotNone(v)
+        for k in ('100','250','500','1000','3000','5000'):
+            self.assertIn('pace_ratio',q['windows'][k])
     def test_missing_micro(self):
         s,r,m=sample()
         self.assertEqual(assess(s,r,[],N,s['price'])[0]['reason'],'micro_missing')
@@ -47,6 +57,8 @@ class Tests(unittest.TestCase):
         q=b.update(dict(e='depthUpdate',s='TESTUSDT',E=N,u=1,b=[[str(ref-.01),'100']],a=[[str(ref+.01),'100']]))
         p=dict(entry=q[2]*1.0005,qty=2,sign=1)
         self.assertIsNone(entry_gate(s,q,N,p,.0006,.0005,b)[0])
+        self.assertEqual(entry_gate(s,q,N,p,.0006,.0005,b,require_ioc=True)[0],'quality_exit_depth')
+        self.assertIsNone(entry_gate(s,q,N,p,.0006,.0005,b,dict(partial=False,filled_qty=2),True)[0])
         self.assertEqual(entry_gate(s,q,N,p,.0006,.0005,None)[0],'quality_book_missing')
         p['qty']=200
         self.assertEqual(entry_gate(s,q,N,p,.0006,.0005,b)[0],'quality_exit_depth')

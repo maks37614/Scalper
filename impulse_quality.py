@@ -5,7 +5,7 @@ from entry_potential import evaluate as potential
 from entry_book_context import evaluate as book_context
 
 VERSION=1
-REASONS=('history','weak_move','weak_delta','micro_missing','micro_stall','opposite_flow','retracing','weakening','inefficient','quote_reversal','book_missing','opposing_wall','exit_depth','below_cost','bad_evidence')
+REASONS=('history','weak_move','weak_delta','weak_pace','micro_missing','micro_stall','opposite_flow','retracing','weakening','inefficient','quote_reversal','book_missing','opposing_wall','exit_depth','below_cost','bad_evidence')
 
 
 def volatility(rows,end):
@@ -48,18 +48,27 @@ def assess(signal,rows,micro_rows,at,price):
     duration=5000 if route=='flow_5s' else 1000 if route=='shock_1s' else raw['window_ms']
     progress=sign*raw['movePct']
     floor=max(.25,min(.60,2*v['medianRangePct']*math.sqrt(duration/5000)))
-    out.update(progress_pct=progress,move_floor_pct=floor,delta_pct=sign*raw['deltaPct'])
+    baseline=max(5000.,sum(r[5]+r[6] for r in rows if end-60<=r[0]<end-15)*60/45)
+    acceleration=raw['usd']*60000/duration/baseline
+    out.update(progress_pct=progress,move_floor_pct=floor,delta_pct=sign*raw['deltaPct'],pace_ratio=acceleration)
     def reject(reason):
         out['reason']=reason
         return out,v
     if progress<floor:return reject('weak_move')
     if sign*raw['deltaPct']<35:return reject('weak_delta')
+    if acceleration<3:return reject('weak_pace')
     windows=out['windows']
-    for n in (1,3,5):
-        windows[str(n*1000)]=window(rows,end,n,sign)
-    for n in (2,5,10):
-        windows[str(n*50)]=window(micro_rows,bucket,n,sign,True)
-    recent=windows['500'];old=window(micro_rows,bucket,10,sign,True,10)
+    def compare(data,bound,n,unit,micro=False):
+        w=window(data,bound,n,sign,micro);previous=window(data,bound,n,sign,micro,n)
+        if w is not None and previous is not None:
+            w.update(pace_ratio=w['usd']/previous['usd'],delta_change=w['delta']-previous['delta'],
+                     previous_move=previous['move'],previous_usd=previous['usd'],
+                     efficiency_ratio=w['efficiency']/previous['efficiency'] if w['efficiency'] is not None and previous['efficiency'] is not None and previous['efficiency']>0 else None)
+        windows[str(n*unit)]=w
+        return previous
+    for n in (1,3,5):compare(rows,end,n,1000)
+    for n in (2,5,10):old=compare(micro_rows,bucket,n,50,True)
+    recent=windows['500']
     out['previous_500']=old
     latest=next((r for r in reversed(micro_rows) if r[0]<bucket),None)
     if recent is None or latest is None or not 0<=at-latest[6]<=100:return reject('micro_missing')
@@ -79,7 +88,7 @@ def assess(signal,rows,micro_rows,at,price):
     return out,v
 
 
-def entry_gate(signal,q,now,position,fee,slip,book):
+def entry_gate(signal,q,now,position,fee,slip,book,ioc_exit=None,require_ioc=False):
     quality=signal.get('quality')
     evidence=dict(version=VERSION,accepted=False)
     def reject(reason):
@@ -89,6 +98,7 @@ def entry_gate(signal,q,now,position,fee,slip,book):
     progress=quality.get('progress_pct')
     if type(progress) not in (int,float) or not math.isfinite(progress) or progress<=0:return reject('quality_bad_evidence')
     if type(quality.get('at')) is not int or not 0<=now-quality['at']<=1500:return reject('quality_bad_evidence')
+    if q[0]<quality['at']-100:return reject('quality_quote_reversal')
     sign=position['sign'];mid=(q[1]+q[2])/2
     drift=sign*10000*(mid/signal['price']-1)
     evidence['drift_bps']=drift
@@ -102,6 +112,7 @@ def entry_gate(signal,q,now,position,fee,slip,book):
     aggressive=recent['usd']*(1+recent['delta']/100)/2
     if ctx.get('label')=='stall_with_wall' or (ctx.get('label')=='opposing_wall' and ctx.get('wall_usd',0)>=2*aggressive):
         return reject('quality_opposing_wall')
+    if require_ioc and (ioc_exit is None or ioc_exit.get('partial') or ioc_exit.get('filled_qty')!=position['qty']):return reject('quality_exit_depth')
     cost=potential(sign,position['entry'],q,fee,slip,position=position,book=book)
     evidence['cost']=cost
     if not cost or cost.get('current_fill_status')!='modeled':return reject('quality_exit_depth')

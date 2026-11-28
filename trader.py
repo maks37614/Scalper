@@ -321,7 +321,13 @@ async def session(s,ledger,pool=None):
             if not p:
                 ledger.record(s,rejection,evidence(q,now));log('rejected_quote',symbol=symbol,reason=rejection,route=route);return
             if QUALITY:
-                rejection,quality_evidence=entry_gate(s,q,NOW(),p,fee,SLIP,book)
+                if EXECUTION:
+                    requested=order_qty(p['qty'],rule,(q[1]+q[2])/2)
+                    if requested<=0:
+                        ledger.record(s,'execution_order_minimum',evidence(q,NOW(),p));return
+                    p['qty']=requested
+                available_exit=ioc(q,book,p['sign']==-1,p['qty'],rule,SLIP,IOC_TOLERANCE) if EXECUTION else None
+                rejection,quality_evidence=entry_gate(s,q,NOW(),p,fee,SLIP,book,available_exit,EXECUTION)
                 if rejection:
                     ledger.record(s,rejection,evidence(q,NOW(),p));log('quality_reject',symbol=symbol,reason=rejection);return
                 p.update(strategy=STRATEGY_LABEL,base_strategy=STRATEGY,quality_version=1,fee=fee,planned_risk=p['qty']*(abs(p['entry']-p['stop']*(1-p['sign']*SLIP))+fee*(p['entry']+p['stop']*(1-p['sign']*SLIP))))
