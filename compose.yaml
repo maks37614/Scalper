@@ -12,6 +12,7 @@ services:
       SCALPER_DEPTH: ${SCALPER_DEPTH:-0}
       SCALPER_SHADOW: ${SCALPER_SHADOW:-1}
       SCALPER_REPLAY: ${SCALPER_REPLAY:-1}
+      SCALPER_RISK_SHADOW: ${SCALPER_RISK_SHADOW:-0}
     healthcheck:
       test: ["CMD", "python", "/app/health.py"]
       interval: 30s

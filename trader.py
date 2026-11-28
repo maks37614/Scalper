@@ -13,6 +13,7 @@ from replay_capture import Capture
 from signal_diagnostics import sanitize_source, timings, key as signal_key, valid_time
 from quote_entry import acquire, close_socket
 from recovery import init as init_recovery, state as recovery_state
+from risk_shadow import RiskShadow
 
 NOW=lambda:int(time.time()*1000)
 SIGNALS=Path(os.getenv('SIGNALS_FILE','/signals/signals.json'))
@@ -23,6 +24,7 @@ FLOW_EXIT=os.getenv('SCALPER_FLOW_EXIT','0')=='1'
 DEPTH=os.getenv('SCALPER_DEPTH','0')=='1'
 SHADOW=os.getenv('SCALPER_SHADOW','1')=='1'
 REPLAY=os.getenv('SCALPER_REPLAY','1')=='1'
+RISK_SHADOW=os.getenv('SCALPER_RISK_SHADOW','0')=='1'
 
 def pos(x):
     try: return type(x) in (int,float) and math.isfinite(x) and x>0
@@ -133,6 +135,9 @@ class Ledger:
             self.db.execute('CREATE INDEX IF NOT EXISTS signal_latency_at_idx ON signal_latency(at)')
             self.db.execute('CREATE TABLE IF NOT EXISTS shadow_results(id TEXT NOT NULL, variant TEXT NOT NULL, at INTEGER NOT NULL, reason TEXT, net REAL, exit REAL, hold_ms INTEGER, PRIMARY KEY(id,variant))')
             self.db.execute('CREATE INDEX IF NOT EXISTS shadow_at_idx ON shadow_results(at)')
+            self.db.execute('CREATE TABLE IF NOT EXISTS risk_shadow_results(id TEXT NOT NULL, variant TEXT NOT NULL, at INTEGER NOT NULL, model TEXT NOT NULL, position TEXT, risk REAL, reason TEXT, net REAL, exit REAL, hold_ms INTEGER, PRIMARY KEY(id,variant))')
+            self.db.execute('CREATE INDEX IF NOT EXISTS risk_shadow_at_idx ON risk_shadow_results(at)')
+            self.db.execute("UPDATE risk_shadow_results SET reason='unresolved_restart' WHERE reason IS NULL")
             self.db.execute('CREATE TABLE IF NOT EXISTS replay_records(id TEXT PRIMARY KEY, at INTEGER NOT NULL, frames INTEGER NOT NULL, truncated INTEGER NOT NULL, payload BLOB NOT NULL)')
             self.db.execute('CREATE INDEX IF NOT EXISTS replay_at_idx ON replay_records(at)')
             self.db.execute('DELETE FROM replay_records WHERE at<?',(NOW()-7*86400000,))
@@ -211,6 +216,13 @@ class Ledger:
             self.db.execute('DELETE FROM replay_records WHERE at<?',(now-7*86400000,))
             self.db.execute('DELETE FROM replay_records WHERE id NOT IN (SELECT id FROM replay_records ORDER BY at DESC,id DESC LIMIT 200)')
         return True
+    def risk_shadow_open(self,s,experiment,model,at):
+        with self.db:
+            self.db.executemany('INSERT INTO risk_shadow_results(id,variant,at,model,position,risk,reason,hold_ms) VALUES (?,?,?,?,?,?,?,?)',[(ident(s),name,at,model,json.dumps(state['p'],allow_nan=False) if state['p'] else None,state['p']['risk'] if state['p'] else None,state['result']['reason'] if state['result'] else None,0 if state['result'] else None) for name,state in experiment.states.items()])
+    def risk_shadow_results(self,s,results):
+        if not results:return
+        with self.db:
+            self.db.executemany('UPDATE risk_shadow_results SET reason=?,net=?,exit=?,hold_ms=? WHERE id=? AND variant=? AND reason IS NULL',[(r['reason'],r['net'],r['exit'],r['hold_ms'],ident(s),name) for name,r in results])
     def shadow_results(self,s,results):
         if not results:return
         with self.db:
@@ -238,7 +250,7 @@ def log(event,**kwargs): print(json.dumps(dict(event=event,at=NOW(),**kwargs),al
 async def session(s,ledger,pool=None):
     p=None; opened=False; finalized=False; ws=None; best=worst=None; opened_monotonic=None; latched=None; depth_deadline=None; exit_state={}; flow=None; flow_task=None; flow_evidence=None
     started=time.monotonic(); exchange=s['exchange']; symbol=s['symbol']
-    route='cold';book=DepthBook(exchange,symbol) if DEPTH else None;depth_evidence=None;liquidity=None;impulse=None;opposing=None;support=None;shadow=None;capture=None;capture_end='observation_end'
+    route='cold';book=DepthBook(exchange,symbol) if DEPTH else None;depth_evidence=None;liquidity=None;impulse=None;opposing=None;support=None;shadow=None;risk_shadow=None;capture=None;capture_end='observation_end'
     def quote_from(msg):return book.update(msg) if book is not None else parse_quote(exchange,symbol,msg)
     try:
         remaining=(s['decision_at']+1000-NOW())/1000
@@ -270,6 +282,9 @@ async def session(s,ledger,pool=None):
             p['flow_exit_enabled']=FLOW_EXIT and STRATEGY=='adaptive'
             ledger.open(s,p,route,q[0],assess(s,q,now,SLIP,p),SHADOW);opened=True;opened_monotonic=time.monotonic()
             if SHADOW:shadow=Shadow(p)
+            if RISK_SHADOW:
+                risk_shadow=RiskShadow(s,q,book,FEE,SLIP)
+                ledger.risk_shadow_open(s,risk_shadow,p['fill_model'],p['opened_at'])
             if REPLAY:capture=Capture(p,FEE,SLIP)
             best=worst=p['sign']*((q[1] if p['sign']==1 else q[2])/p['entry']-1)*10000
             exit_state['peak']=q[1] if p['sign']==1 else q[2]
@@ -303,8 +318,9 @@ async def session(s,ledger,pool=None):
             elapsed=int((time.monotonic()-opened_monotonic)*1000)
             if capture is not None:capture.add(q,elapsed,book)
             if shadow is not None and shadow.pending():ledger.shadow_results(s,shadow.update(q,elapsed,book,FEE,SLIP))
+            if risk_shadow is not None and risk_shadow.pending():ledger.risk_shadow_results(s,risk_shadow.update(q,elapsed,book))
             if finalized:
-                if shadow is None or not shadow.pending():return
+                if not ((shadow and shadow.pending()) or (risk_shadow and risk_shadow.pending())):return
                 continue
             mark=p['sign']*((q[1] if p['sign']==1 else q[2])/p['entry']-1)*10000
             best=max(best,mark);worst=min(worst,mark)
@@ -334,7 +350,7 @@ async def session(s,ledger,pool=None):
                     depth_evidence['exit_fill']=book.fill(p['sign']==-1,p['qty'],SLIP) if price is not None else None
                 ledger.close(s,reason,price,net,(best,worst,elapsed),flow_evidence,depth_evidence);finalized=True
                 log('exit',symbol=symbol,reason=reason,price=price,net=net,summary=ledger.summary())
-                if reason.startswith('unresolved') or shadow is None or not shadow.pending():return
+                if reason.startswith('unresolved') or not ((shadow and shadow.pending()) or (risk_shadow and risk_shadow.pending())):return
     except asyncio.CancelledError:
         capture_end='shutdown'
         if opened and not finalized:
@@ -360,7 +376,10 @@ async def session(s,ledger,pool=None):
         end_ms=int((time.monotonic()-opened_monotonic)*1000) if opened_monotonic is not None else 0
         try:
             try:
-                if shadow is not None and shadow.pending():ledger.shadow_results(s,shadow.abort('unresolved_observation_end',end_ms))
+                try:
+                    if shadow is not None and shadow.pending():ledger.shadow_results(s,shadow.abort('unresolved_observation_end',end_ms))
+                finally:
+                    if risk_shadow is not None and risk_shadow.pending():ledger.risk_shadow_results(s,risk_shadow.abort(end_ms))
             finally:
                 if capture is not None:
                     try:
@@ -404,7 +423,7 @@ async def main():
     stop=asyncio.Event()
     loop=asyncio.get_running_loop()
     for sig in (signal.SIGTERM,signal.SIGINT):loop.add_signal_handler(sig,stop.set)
-    log('startup',strategy=STRATEGY,depth=DEPTH,shadow=SHADOW,replay=REPLAY,flow_exit=FLOW_EXIT and STRATEGY=='adaptive',summary=ledger.summary());last_attempt=0.;last_status=0.;last_diag=0.;last_bridge=None
+    log('startup',strategy=STRATEGY,depth=DEPTH,shadow=SHADOW,risk_shadow=RISK_SHADOW,replay=REPLAY,flow_exit=FLOW_EXIT and STRATEGY=='adaptive',summary=ledger.summary());last_attempt=0.;last_status=0.;last_diag=0.;last_bridge=None
     seen=set(); pending={}; initialized=False
     try:
         while not stop.is_set():
@@ -432,7 +451,7 @@ async def main():
                     ledger.missed_if_available(s,'expired_without_attempt' if bridge_status=='ok' else 'bridge_unavailable')
                     pending.pop(key,None)
             if time.monotonic()-last_diag>=2 or bridge_status!=last_bridge:
-                ledger.diagnostics(at=now,strategy=STRATEGY,depth=DEPTH,shadow=SHADOW,replay=REPLAY,flow_exit=FLOW_EXIT and STRATEGY=='adaptive',bridge_status=bridge_status,bridge_at=bridge_at,source=source_meta,history_count=len(signals),fresh_count=len(valid),newest=newest,can_trade=not block and bridge_status=='ok',block_reason=block,quote_ready=pool.ready())
+                ledger.diagnostics(at=now,strategy=STRATEGY,depth=DEPTH,shadow=SHADOW,risk_shadow=RISK_SHADOW,replay=REPLAY,flow_exit=FLOW_EXIT and STRATEGY=='adaptive',bridge_status=bridge_status,bridge_at=bridge_at,source=source_meta,history_count=len(signals),fresh_count=len(valid),newest=newest,can_trade=not block and bridge_status=='ok',block_reason=block,quote_ready=pool.ready())
                 last_diag=time.monotonic()
                 if bridge_status!=last_bridge:log('bridge',status=bridge_status);last_bridge=bridge_status
             if time.monotonic()-last_status>=60:

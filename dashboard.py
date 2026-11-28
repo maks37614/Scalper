@@ -64,6 +64,24 @@ def read_stats():
         stats['replay']=None
         try:stats['replay']=dict(conn.execute('SELECT count(*) AS n,coalesce(sum(frames),0) AS frames,coalesce(sum(truncated),0) AS truncated,coalesce(sum(length(payload)),0) AS bytes FROM replay_records WHERE at>=?',(int(time.time()*1000)-7*86400000,)).fetchone())
         except sqlite3.OperationalError:pass
+        stats['risk_coverage']=[];stats['risk_pairs']=[]
+        try:
+            cutoff=int(time.time()*1000)-7*86400000
+            stats['risk_coverage']=[dict(r) for r in conn.execute("""
+                SELECT model,variant,count(*) AS n,count(net) AS resolved,
+                sum(CASE WHEN reason LIKE 'reject_%' THEN 1 ELSE 0 END) AS rejected,
+                sum(CASE WHEN reason LIKE 'unresolved%' THEN 1 ELSE 0 END) AS unknown
+                FROM risk_shadow_results WHERE at>=? GROUP BY model,variant
+            """,(cutoff,))]
+            for cohort,where,num in (('fixed',"variant LIKE 'risk_fixed_%'",4),('adaptive_vs_standard',"variant IN ('risk_fixed_30_90_15_v1','risk_adaptive_v1')",2)):
+                stats['risk_pairs'].extend(dict(r,cohort=cohort) for r in conn.execute(f"""
+                    WITH paired AS (SELECT id FROM risk_shadow_results WHERE at>=? AND {where} GROUP BY id HAVING count(*)=? AND count(net)=?)
+                    SELECT model,variant,count(*) AS n,sum(net) AS net,avg(net/risk) AS mean_r,
+                    avg(net) AS mean_net,sum(net>0) AS wins
+                    FROM risk_shadow_results JOIN paired USING(id) WHERE {where}
+                    GROUP BY model,variant ORDER BY model,variant
+                """,(cutoff,num,num)))
+        except sqlite3.OperationalError:pass
         stats['shadow']=[];stats['shadow_coverage']=[]
         try:
             stats['shadow_coverage']=[dict(r) for r in conn.execute('SELECT variant,count(*) AS n,sum(net IS NOT NULL) AS resolved,sum(reason IS NULL) AS pending FROM shadow_results WHERE at>=? GROUP BY variant',(int(time.time()*1000)-7*86400000,))]
@@ -165,6 +183,9 @@ def render():
         table += '<h2>Паралельні сценарії виходу (7 днів)</h2><p>Однаковий прийнятий вхід і розмір позиції. Не окремі рахунки; ризик варіантів різний. Порівняння PnL лише на спільних сигналах, де всі 4 виходи відомі.</p>'
         table += audit_table(('Варіант','Сигнали','Відомі виходи','Очікують'),[(r['variant'],r['n'],r['resolved'],r['pending']) for r in s['shadow_coverage']])
         table += audit_table(('Варіант','Спільні угоди','PnL USDT','Сер. PnL USDT','Win rate %'),[(r['variant'],r['n'],number(r['net']),number(r['mean_net']),number(100*r['wins']/r['n'])) for r in s['shadow']])
+        table += '<h2>Сценарії однакового модельного ризику (7 днів)</h2><p>Ризик 2,50 USDT на умовні 1000 USDT, не фактичний баланс. Власний обсяг та ціна входу кожного сценарію. Адаптивний вихід за ціною, без виходу за потоком. Гепи та прослизання можуть збільшити збиток. Порівнюються лише спільні відомі результати окремо для BBO/Depth; відхилені та невідомі виходи показано окремо.</p>'
+        table += audit_table(('Модель','Варіант','Сигнали','Відомі','Відхилені','Невідомі','Очікують'),[(r['model'],r['variant'],r['n'],r['resolved'],r['rejected'],r['unknown'],r['n']-r['resolved']-r['rejected']-r['unknown']) for r in s['risk_coverage']])
+        table += audit_table(('Група','Модель','Варіант','Спільні угоди','PnL USDT','Сер. PnL','Сер. R','Win rate %'),[(r['cohort'],r['model'],r['variant'],r['n'],number(r['net']),number(r['mean_net']),number(r['mean_r'],3),number(100*r['wins']/r['n'])) for r in s['risk_pairs']])
         curve='<h2>Реалізований демобаланс</h2><p>До 200 останніх завершених угод. Просадка розрахована за всією історією відомих виходів; внутрішньопозиційна просадка та невідомі результати не враховані.</p>'+chart_svg(perf['curve'])
         status = 200
     except (sqlite3.Error, ValueError, KeyError, TypeError, OverflowError, OSError):
