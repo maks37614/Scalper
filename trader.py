@@ -514,6 +514,8 @@ async def main():
             valid=sorted((s for s in signals if eligible(s,now)),key=lambda s:(s.get('scanner_rank',0) if pos(s.get('scanner_rank')) else 0,s['decision_at']),reverse=True)
             newest=max(signals,key=lambda s:s['decision_at'],default=None)
             block=idle_gate.get(ledger,now,time.monotonic(),bool(valid),task is not None)
+            rules_ready=RULES.status() if EXECUTION else {}
+            if EXECUTION and not block and not any(rules_ready.values()):block='execution_rules_missing'
             if not block and time.monotonic()-last_attempt<3:block='attempt_cooldown'
             if bridge_status=='ok':
                 keys={ident(s) for s in signals}
@@ -532,7 +534,7 @@ async def main():
                     ledger.missed_if_available(s,'expired_without_attempt' if bridge_status=='ok' else 'bridge_unavailable')
                     pending.pop(key,None)
             if time.monotonic()-last_diag>=2 or bridge_status!=last_bridge:
-                ledger.diagnostics(at=now,strategy=('reverse_exec_'+STRATEGY if EXECUTION else 'reverse_market_'+STRATEGY if REVERSE else STRATEGY),reverse=REVERSE,depth=DEPTH,shadow=SHADOW and not REVERSE,risk_shadow=RISK_SHADOW and not REVERSE,replay=REPLAY,flow_exit=FLOW_EXIT and STRATEGY=='adaptive' and not REVERSE,bridge_status=bridge_status,bridge_at=bridge_at,source=source_meta,history_count=len(signals),fresh_count=len(valid),newest=newest,can_trade=not block and bridge_status=='ok',block_reason=block,quote_ready=pool.ready())
+                ledger.diagnostics(at=now,strategy=('reverse_exec_'+STRATEGY if EXECUTION else 'reverse_market_'+STRATEGY if REVERSE else STRATEGY),reverse=REVERSE,depth=DEPTH,shadow=SHADOW and not REVERSE,risk_shadow=RISK_SHADOW and not REVERSE,replay=REPLAY,flow_exit=FLOW_EXIT and STRATEGY=='adaptive' and not REVERSE,bridge_status=bridge_status,bridge_at=bridge_at,source=source_meta,history_count=len(signals),fresh_count=len(valid),newest=newest,can_trade=not block and bridge_status=='ok',block_reason=block,quote_ready=pool.ready(),execution_rules=rules_ready,execution_enabled=EXECUTION,execution_fees=FEES if EXECUTION else {},execution_entry_delay_ms=ENTRY_DELAY if EXECUTION else None,execution_exit_delay_ms=EXIT_DELAY if EXECUTION else None)
                 last_diag=time.monotonic()
                 if bridge_status!=last_bridge:log('bridge',status=bridge_status);last_bridge=bridge_status
             if time.monotonic()-last_status>=60:

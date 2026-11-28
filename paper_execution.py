@@ -84,6 +84,9 @@ class RuleCache:
     def get(self,exchange,symbol):
         at,rows=self.data.get(exchange,(0,{}))
         return rows.get(symbol) if 0<=time.monotonic()-at<=900 else None
+    def status(self):
+        now=time.monotonic()
+        return {e:len(rows) if 0<=now-at<=900 else 0 for e,(at,rows) in self.data.items()}
     async def refresh(self,exchange,log):
         while True:
             try:
