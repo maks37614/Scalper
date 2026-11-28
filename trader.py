@@ -2,11 +2,13 @@
 import asyncio, fcntl, json, math, os, re, signal, sqlite3, time
 from pathlib import Path
 from warm_quotes import WarmPool, connect, subscription
+from strategy import MODES, stop_distance, next_exit
 
 NOW=lambda:int(time.time()*1000)
 SIGNALS=Path(os.getenv('SIGNALS_FILE','/signals/signals.json'))
 DB=os.getenv('TRADER_DB','/data/trader.sqlite3')
 FEE=.0006; SLIP=.0005; STOP=.003; TARGET=.009; RISK=.0025; INITIAL=1000.; MAX_HOLD=15000
+STRATEGY=os.getenv('SCALPER_STRATEGY','fixed')
 
 def pos(x):
     try: return type(x) in (int,float) and math.isfinite(x) and x>0
@@ -44,24 +46,27 @@ def parse_quote(exchange,symbol,m):
         return q
     except (KeyError,ValueError,TypeError,IndexError,OverflowError,AttributeError): return None
 
-def plan(s,q,equity,now,risk_budget=None):
-    return plan_checked(s,q,equity,now,risk_budget)[0]
+def plan(s,q,equity,now,risk_budget=None,mode='fixed'):
+    return plan_checked(s,q,equity,now,risk_budget,mode)[0]
 
-def plan_checked(s,q,equity,now,risk_budget=None):
+def plan_checked(s,q,equity,now,risk_budget=None,mode='fixed'):
     if not eligible(s,now): return None,'signal_expired'
     if not fresh(q[0],now,1000) or q[0]<s['signal_at']-250: return None,'quote_stale'
     _,bid,ask,bqty,aqty,_=q
     if not all(pos(x) for x in (bid,ask,bqty,aqty,equity)) or ask<=bid: return None,'invalid_quote'
-    if (ask-bid)/((ask+bid)/2)>.0008: return None,'spread'
+    spread=(ask-bid)/((ask+bid)/2)
+    if spread>.0008: return None,'spread'
     sign=1 if s['direction']=='up' else -1
     entry=(ask if sign==1 else bid)*(1+sign*SLIP)
     if abs(entry/s['price']-1)>.001: return None,'price_deviation'
-    stop=entry*(1-sign*STOP); target=entry*(1+sign*TARGET); stopfill=stop*(1-sign*SLIP)
+    distance,source=stop_distance(mode,s.get('volatility'),spread)
+    if distance is None:return None,source
+    stop=entry*(1-sign*distance); target=entry*(1+sign*TARGET); stopfill=stop*(1-sign*SLIP)
     budget=equity*RISK if risk_budget is None else min(equity*RISK,risk_budget)
     qty=min(equity/entry,budget/(abs(entry-stopfill)+FEE*(entry+stopfill)))
     if not pos(qty): return None,'risk_budget'
     if qty>(aqty if sign==1 else bqty): return None,'entry_depth'
-    return dict(entry=entry,stop=stop,target=target,qty=qty,sign=sign,opened_at=now),None
+    return dict(entry=entry,stop=stop,target=target,qty=qty,sign=sign,opened_at=now,strategy=mode,stop_distance=distance,stop_source=source),None
 
 def exit_reason(p,q,now):
     sign=p['sign'];quote=q[1] if sign==1 else q[2]
@@ -143,7 +148,7 @@ class Ledger:
     def close(self,s,reason,price=None,net=None,metrics=None):
         if reason.startswith('unresolved'):
             if price is not None or net is not None: raise ValueError('unresolved fill cannot have pnl')
-        elif reason not in ('stop','target','timeout') or not pos(price) or type(net) not in (float,int) or not math.isfinite(net):
+        elif reason not in ('stop','target','timeout','trailing_stop','price_fade') or not pos(price) or type(net) not in (float,int) or not math.isfinite(net):
             raise ValueError('invalid resolved fill')
         now=NOW()
         with self.db:
@@ -159,7 +164,7 @@ class Ledger:
 def log(event,**kwargs): print(json.dumps(dict(event=event,at=NOW(),**kwargs),allow_nan=False),flush=True)
 
 async def session(s,ledger,pool=None):
-    p=None; opened=False; finalized=False; ws=None; best=worst=None; opened_monotonic=None; latched=None; depth_deadline=None
+    p=None; opened=False; finalized=False; ws=None; best=worst=None; opened_monotonic=None; latched=None; depth_deadline=None; exit_state={}
     started=time.monotonic(); exchange=s['exchange']; symbol=s['symbol']
     route='cold'
     try:
@@ -188,13 +193,14 @@ async def session(s,ledger,pool=None):
                 ledger.record(s,'signal_withdrawn');return
             if not ledger.can_trade(now):
                 ledger.record(s,'risk_or_position_block');return
-            p,rejection=plan_checked(s,q,ledger.equity(),now,ledger.remaining_risk(now))
+            p,rejection=plan_checked(s,q,ledger.equity(),now,ledger.remaining_risk(now),STRATEGY)
             if not p:
                 ledger.record(s,rejection);log('rejected_quote',symbol=symbol,reason=rejection,route=route);return
             if not eligible(s,NOW()):
                 ledger.record(s,'signal_expired');return
             ledger.open(s,p,route,q[0]);opened=True;opened_monotonic=time.monotonic()
             best=worst=p['sign']*((q[1] if p['sign']==1 else q[2])/p['entry']-1)*10000
+            exit_state['peak']=q[1] if p['sign']==1 else q[2]
         log('entry',signal=s,position=p,decision_latency_ms=p['opened_at']-s['decision_at'],route=route,quote_age_ms=p['opened_at']-q[0])
         last=q; last_monotonic=time.monotonic()
         gap=4.5 if exchange=='bybit' else 3.
@@ -214,7 +220,7 @@ async def session(s,ledger,pool=None):
             elapsed=int((time.monotonic()-opened_monotonic)*1000)
             mark=p['sign']*((q[1] if p['sign']==1 else q[2])/p['entry']-1)*10000
             best=max(best,mark);worst=min(worst,mark)
-            latched=latched or exit_reason(p,q,p['opened_at']+elapsed)
+            latched=latched or next_exit(p,q[1] if p['sign']==1 else q[2],elapsed,exit_state,FEE,SLIP)
             result=exit_plan(p,q,p['opened_at']+elapsed,latched)
             if result:
                 reason,price,net=result
@@ -260,6 +266,7 @@ def read_signals(now):
     except (OSError,ValueError,AttributeError,TypeError):return [],'bridge_unavailable',None
 
 async def main():
+    if STRATEGY not in MODES:raise ValueError('SCALPER_STRATEGY must be fixed or adaptive')
     lock=process_lock(DB)
     try:ledger=Ledger(DB)
     except BaseException:
@@ -268,7 +275,7 @@ async def main():
     stop=asyncio.Event()
     loop=asyncio.get_running_loop()
     for sig in (signal.SIGTERM,signal.SIGINT):loop.add_signal_handler(sig,stop.set)
-    log('startup',summary=ledger.summary());last_attempt=0.;last_status=0.;last_diag=0.;last_bridge=None
+    log('startup',strategy=STRATEGY,summary=ledger.summary());last_attempt=0.;last_status=0.;last_diag=0.;last_bridge=None
     seen=set(); pending={}; initialized=False
     try:
         while not stop.is_set():
@@ -296,7 +303,7 @@ async def main():
                     ledger.missed_if_available(s,'expired_without_attempt' if bridge_status=='ok' else 'bridge_unavailable')
                     pending.pop(key,None)
             if time.monotonic()-last_diag>=2 or bridge_status!=last_bridge:
-                ledger.diagnostics(at=now,bridge_status=bridge_status,bridge_at=bridge_at,history_count=len(signals),fresh_count=len(valid),newest=newest,can_trade=not block and bridge_status=='ok',block_reason=block,quote_ready=pool.ready())
+                ledger.diagnostics(at=now,strategy=STRATEGY,bridge_status=bridge_status,bridge_at=bridge_at,history_count=len(signals),fresh_count=len(valid),newest=newest,can_trade=not block and bridge_status=='ok',block_reason=block,quote_ready=pool.ready())
                 last_diag=time.monotonic()
                 if bridge_status!=last_bridge:log('bridge',status=bridge_status);last_bridge=bridge_status
             if time.monotonic()-last_status>=60:

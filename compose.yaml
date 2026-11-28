@@ -6,6 +6,8 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
+    environment:
+      SCALPER_STRATEGY: ${SCALPER_STRATEGY:-fixed}
     mem_limit: 128m
     cpus: 0.35
     volumes:

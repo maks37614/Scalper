@@ -34,6 +34,7 @@ def read_stats():
             coalesce(-sum(CASE WHEN net<0 THEN net END),0) AS loss
             FROM trades
         """).fetchone())
+        stats['strategies']=[dict(r) for r in conn.execute("SELECT coalesce(json_extract(position,'$.strategy'),'fixed') AS mode,count(*) AS n,coalesce(sum(net),0) AS net,coalesce(sum(net IS NOT NULL),0) AS resolved FROM trades GROUP BY mode")]
         rows = [dict(r) for r in conn.execute("""
             SELECT id, signal, position, opened, closed, reason, exit, net
             FROM trades ORDER BY opened DESC LIMIT 50
@@ -64,6 +65,7 @@ def render():
         ]
         runtime=s['runtime']; now=int(time.time()*1000); heartbeat=runtime.get('at',0); newest=runtime.get('newest') or {}
         metrics.extend([('Стан бота','Активний' if 0<=now-heartbeat<=6000 else 'Немає свіжих даних'),('Hunter Bridge',runtime.get('bridge_status','—')),('Сигналів в історії',runtime.get('history_count','—')),('Свіжі на момент перевірки',runtime.get('fresh_count','—')),('Останній сигнал',newest.get('symbol','—')),('Час рішення UTC',timestamp(newest.get('decision_at'))),('Спроби за 7 днів',sum(x['n'] for x in s['outcomes']))])
+        metrics.append(('Режим стратегії',runtime.get('strategy','—')))
         ready=runtime.get('quote_ready',{}) if 0<=now-heartbeat<=6000 else {}
         metrics.extend([('Binance WS','Готовий' if ready.get('binance') else 'Немає резерву'),('Bybit WS','Готовий' if ready.get('bybit') else 'Немає резерву'),('Нові сигнали (7 днів)',sum(x['n'] for x in s['observations'])),('Блокування',runtime.get('block_reason') or '—')])
         notice = 'Нові входи заблоковано: є невизначений вихід.' if s['unresolved'] else 'Тільки завершені угоди з відомим результатом враховано в PnL. Стан процесу перевіряється через Docker.'
@@ -76,11 +78,12 @@ def render():
             values = [timestamp(trade['opened']),signal.get('exchange',''),signal.get('symbol',''),
                       'LONG' if signal.get('direction')=='up' else 'SHORT',
                       number(p.get('entry'),8),number(p.get('stop'),8),number(p.get('target'),8),
-                      number(trade['exit'],8),trade['reason'] or 'open',number(trade['net']),execution.get('route','—'),execution.get('decision_age_ms','—'),number(execution.get('best_bps')),number(execution.get('worst_bps')),execution.get('hold_ms') if execution.get('hold_ms') is not None else '—']
+                      number(trade['exit'],8),p.get('strategy','fixed'),trade['reason'] or 'open',number(trade['net']),execution.get('route','—'),execution.get('decision_age_ms','—'),number(execution.get('best_bps')),number(execution.get('worst_bps')),execution.get('hold_ms') if execution.get('hold_ms') is not None else '—']
             rows.append('<tr>'+''.join(f'<td>{esc(v)}</td>' for v in values)+'</tr>')
-        table = '<div class="scroll"><table><thead><tr>' + ''.join(f'<th>{h}</th>' for h in ('Час UTC','Біржа','Монета','Сторона','Вхід','SL','TP','Вихід','Причина','PnL USDT','WS','Вхід мс','MFE bps','MAE bps','Утримання мс')) + '</tr></thead><tbody>' + (''.join(rows) or '<tr><td colspan="15">Угод ще немає.</td></tr>') + '</tbody></table></div>'
+        table = '<div class="scroll"><table><thead><tr>' + ''.join(f'<th>{h}</th>' for h in ('Час UTC','Біржа','Монета','Сторона','Вхід','SL','TP','Вихід','Стратегія','Причина','PnL USDT','WS','Вхід мс','MFE bps','MAE bps','Утримання мс')) + '</tr></thead><tbody>' + (''.join(rows) or '<tr><td colspan="16">Угод ще немає.</td></tr>') + '</tbody></table></div>'
         table += '<h2>Результати спроб (7 днів)</h2><p>'+esc(' · '.join(str(x['outcome'])+': '+str(x['n']) for x in s['outcomes']) or 'Спроб ще немає.')+'</p>'
         table += '<h2>Спостережені сигнали (7 днів)</h2><p>'+esc(' · '.join(str(x['reason'])+': '+str(x['n']) for x in s['observations']) or 'Нових сигналів ще немає.')+'</p>'
+        table += '<h2>Результати окремо за режимами</h2><p>'+esc(' · '.join(str(x['mode'])+': '+str(x['resolved'])+'/'+str(x['n'])+' угод з відомим PnL, '+number(x['net'])+' USDT' for x in s['strategies']) or 'Угод ще немає.')+'</p>'
         status = 200
     except (sqlite3.Error, ValueError, KeyError, TypeError, OverflowError, OSError):
         notice = 'База угод поки недоступна. Перевірте запуск торгового контейнера.'
@@ -92,7 +95,7 @@ def render():
 :root{color-scheme:dark;font-family:system-ui,sans-serif}body{margin:0;background:#101319;color:#e7ebf1}main{max-width:1150px;margin:auto;padding:24px}header{display:flex;gap:12px;align-items:center;flex-wrap:wrap}h1{font-size:24px}span{color:#80d8c1;font-size:13px}p,small{color:#aab3c0}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:12px}.metric{border:1px solid #303743;background:#181d26;padding:16px;border-radius:10px;display:grid;gap:8px}strong{font-size:20px}.scroll{overflow:auto}table{width:100%;border-collapse:collapse;font-size:13px;white-space:nowrap}td,th{text-align:left;padding:12px 10px;border-bottom:1px solid #303743}th{color:#aab3c0}footer{color:#aab3c0;font-size:12px;margin-top:20px}
 </style></head><body><main><header><h1>h00k Scalper</h1><span>PAPER TRADING · READ ONLY</span></header>'''
     body += '<p>'+esc(notice)+'</p><section class="grid">'+cards+'</section><h2>Останні угоди</h2>'+table
-    body += '<footer>Демо-стратегія: SL 0,30% · TP 0,90% · Ризик 0,25%. Реальних ордерів немає. Оновлення кожні 10 секунд.</footer></main></body></html>'
+    body += '<footer>Демо-стратегії: fixed SL 0,30%; adaptive SL 0,15–0,50%. TP 0,90% · Ризик до 0,25%. Реальних ордерів немає. Оновлення кожні 10 секунд.</footer></main></body></html>'
     return status, body.encode('utf-8')
 
 class Handler(BaseHTTPRequestHandler):

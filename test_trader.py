@@ -72,6 +72,16 @@ class Test(unittest.TestCase):
   self.assertEqual(exit_plan(p,recovered,N+2,'stop')[0],'stop')
  def test_extreme_timestamps(self):
   self.assertFalse(signal_shape(dict(S,decision_at=10**100)))
+ def test_adaptive_plan(self):
+  v=dict(baselineWindows=9,medianRangePct=.05,p90RangePct=.10,recentRangePct=.40)
+  s=dict(S,volatility=v);p=plan(s,Q,1000,N,mode='adaptive')
+  self.assertIsNotNone(p);self.assertAlmostEqual(p['stop_distance'],.002)
+  self.assertAlmostEqual(exit_plan(p,(N+1,p['stop'],p['stop']+.01,100,100,11),N+1)[2],-2.5)
+  self.assertEqual(plan_checked(S,Q,1000,N,mode='adaptive')[1],'volatility_missing')
+ def test_bridge_volatility(self):
+  v=dict(baselineWindows=9,medianRangePct=.05,p90RangePct=.10,recentRangePct=.40)
+  e=dict(exchange='binance',marketType='futures',symbol='TESTUSDT',direction='up',turnoverSource='observed_trades',decisionAt=N,activity=dict(stage='impulse',at=N-100,price=100,shortVolatility=v))
+  u=dict(config=dict(enabled=True),history=[e]);self.assertEqual(extract({'x':u})[0]['volatility'],v)
 if __name__=='__main__':unittest.main()
 
 

@@ -1,6 +1,7 @@
 """Host-only reader. Never writes to Hunter, exports only public signal fields."""
 import json, os, sys, time, tempfile, re, math
 from pathlib import Path
+from strategy import volatility
 
 def extract(raw, owner=''):
     if not isinstance(raw, dict): raise ValueError('invalid Hunter store')
@@ -25,7 +26,10 @@ def extract(raw, owner=''):
         try:
             if type(at) is not int or type(decision) is not int or not 0<at<=decision<=9999999999999 or type(price) not in (int,float) or not math.isfinite(price) or price<=0: continue
         except OverflowError:continue
-        result.append(dict(exchange=e['exchange'],symbol=symbol,direction=e['direction'],signal_at=at,decision_at=decision,price=price))
+        row=dict(exchange=e['exchange'],symbol=symbol,direction=e['direction'],signal_at=at,decision_at=decision,price=price)
+        v=volatility(a.get('shortVolatility'))
+        if v is not None:row['volatility']=v
+        result.append(row)
     return result
 
 def publish(dst, signals, status='ok'):
