@@ -6,6 +6,7 @@ import sqlite3
 import time
 from contextlib import closing
 from pathlib import Path
+from recovery import state as recovery_state
 
 
 def age(at,now):
@@ -38,13 +39,16 @@ def inspect(db_path,signal_path,now=None,integrity=False):
             a=age(runtime.get('at'),now)
             checks['trader']={'ok':a is not None and a<=6000,'heartbeat_age_ms':a,'can_trade':runtime.get('can_trade') is True}
             reason=runtime.get('block_reason')
-            if reason in ('session_busy','unresolved_halt','position_open','daily_risk_halt','cooldown','attempt_cooldown'):checks['trader']['block_reason']=reason
+            if reason in ('session_busy','unresolved_halt','position_open','daily_risk_halt','recovery_day_halt','cooldown','attempt_cooldown'):checks['trader']['block_reason']=reason
             ready=runtime.get('quote_ready')
             checks['warm_sockets']={e:bool(isinstance(ready,dict) and ready.get(e) is True and checks['trader']['ok']) for e in ('binance','bybit')}
             active,unresolved,resolved=db.execute("SELECT count(CASE WHEN closed IS NULL THEN 1 END),count(CASE WHEN reason LIKE 'unresolved%' THEN 1 END),count(net) FROM trades").fetchone()
             checks['ledger']={'ok':True,'active':active,'unresolved':unresolved,'resolved':resolved}
             if active>1:warnings.append('multiple_active_positions')
-            if unresolved:warnings.append('unresolved_trades_block_entries')
+            recovery=recovery_state(db,now);checks['ledger']['recovery']=recovery
+            if recovery['pending']:warnings.append('unresolved_trades_block_entries')
+            if recovery['blocked_until'] is not None:warnings.append('recovery_day_halt')
+            if acknowledged:=recovery['acknowledged']:checks['ledger']['known_pnl_only']=True
             if integrity:
                 good=all(r[0]=='ok' for r in db.execute('PRAGMA quick_check'))
                 checks['ledger']['integrity_ok']=good

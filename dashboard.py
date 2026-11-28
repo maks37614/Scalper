@@ -7,6 +7,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from performance import read_performance, chart_svg
+from recovery import state as recovery_state
 
 DB = 'file:/data/trader.sqlite3?mode=ro'
 
@@ -36,6 +37,7 @@ def read_stats():
             FROM trades
         """).fetchone())
         stats['performance']=read_performance(conn)
+        stats['recovery']=recovery_state(conn,int(time.time()*1000))
         stats['strategies']=[dict(r) for r in conn.execute("SELECT coalesce(json_extract(position,'$.strategy'),'fixed') AS mode,count(*) AS n,coalesce(sum(net),0) AS net,coalesce(sum(net IS NOT NULL),0) AS resolved FROM trades GROUP BY mode")]
         rows = [dict(r) for r in conn.execute("""
             SELECT id, signal, position, opened, closed, reason, exit, net
@@ -129,7 +131,10 @@ def render():
         metrics.extend([('Binance WS','Готовий' if ready.get('binance') else 'Немає резерву'),('Bybit WS','Готовий' if ready.get('bybit') else 'Немає резерву'),('Нові сигнали (7 днів)',sum(x['n'] for x in s['observations'])),('Блокування',runtime.get('block_reason') or '—')])
         if s['replay'] is not None:
             r=s['replay'];metrics.extend([('Записи Replay',r['n']),('Котирування Replay',r['frames']),('Обрізані записи',r['truncated']),('Дані Replay MiB',number(r['bytes']/1048576))])
-        notice = 'Нові входи заблоковано: є невизначений вихід.' if s['unresolved'] else 'Тільки завершені угоди з відомим результатом враховано в PnL. Стан процесу перевіряється через Docker.'
+        recovery=s['recovery']
+        metrics.extend([('Непідтверджені невідомі виходи',recovery['pending']),('Переглянуті невідомі виходи',recovery['acknowledged']),('Пауза відновлення до UTC',timestamp(recovery['blocked_until']))])
+        notice = 'Нові входи заблоковано: є непереглянутий невизначений вихід.' if recovery['pending'] else 'Пауза відновлення до наступної доби UTC.' if recovery['blocked_until'] is not None else 'Стан процесу перевіряється через Docker.'
+        if s['unresolved']:notice+=' Баланс і показники PnL неповні: невідомі результати не враховано.'
         cards = ''.join(f'<div class="metric"><small>{esc(k)}</small><strong>{esc(v)}</strong></div>' for k,v in metrics)
         rows = []
         for trade in trades:

@@ -12,6 +12,7 @@ from shadow import Shadow, VARIANTS
 from replay_capture import Capture
 from signal_diagnostics import sanitize_source, timings, key as signal_key, valid_time
 from quote_entry import acquire, close_socket
+from recovery import init as init_recovery, state as recovery_state
 
 NOW=lambda:int(time.time()*1000)
 SIGNALS=Path(os.getenv('SIGNALS_FILE','/signals/signals.json'))
@@ -114,6 +115,7 @@ class Ledger:
         self.db=sqlite3.connect(path); self.db.execute('PRAGMA journal_mode=WAL');self.db.execute('PRAGMA synchronous=FULL')
         self.db.executescript('''CREATE TABLE IF NOT EXISTS trades(id TEXT PRIMARY KEY, signal TEXT NOT NULL, opened INTEGER NOT NULL, position TEXT NOT NULL, closed INTEGER, reason TEXT, exit REAL, net REAL); CREATE TABLE IF NOT EXISTS attempts(id TEXT PRIMARY KEY, at INTEGER NOT NULL);''')
         with self.db:
+            init_recovery(self.db)
             self.db.execute('CREATE TABLE IF NOT EXISTS diagnostics(key TEXT PRIMARY KEY, value TEXT NOT NULL)')
             self.db.execute('CREATE TABLE IF NOT EXISTS outcomes(id TEXT PRIMARY KEY, at INTEGER NOT NULL, symbol TEXT NOT NULL, exchange TEXT NOT NULL, outcome TEXT NOT NULL)')
             self.db.execute('CREATE TABLE IF NOT EXISTS observations(id TEXT PRIMARY KEY, at INTEGER NOT NULL, age_ms INTEGER NOT NULL, reason TEXT NOT NULL)')
@@ -159,7 +161,9 @@ class Ledger:
     def missed_if_available(self,s,reason):
         with self.db: self.db.execute("UPDATE observations SET reason=? WHERE id=? AND reason='available'",(reason,ident(s)))
     def block_reason(self,now):
-        if self.db.execute("SELECT 1 FROM trades WHERE reason LIKE 'unresolved%' LIMIT 1").fetchone():return 'unresolved_halt'
+        recovery=recovery_state(self.db,now)
+        if recovery['pending']:return 'unresolved_halt'
+        if recovery['blocked_until'] is not None:return 'recovery_day_halt'
         if self.db.execute('SELECT 1 FROM trades WHERE closed IS NULL LIMIT 1').fetchone():return 'position_open'
         if self.equity()<=0 or self.remaining_risk(now)<=0:return 'daily_risk_halt'
         last=self.db.execute('SELECT coalesce(max(opened),0) FROM trades').fetchone()[0]
