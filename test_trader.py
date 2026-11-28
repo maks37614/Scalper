@@ -13,19 +13,22 @@ class Test(unittest.TestCase):
  def test_reject(self):
   self.assertFalse(eligible(S,N+1001));self.assertIsNone(plan(S,(N,99,101,100,100,10),1000,N));self.assertIsNone(plan(S,(N,99.99,100.01,100,.00001,10),1000,N));self.assertIsNone(plan(S,(N,100.5,100.51,100,100,10),1000,N))
  def test_reverse_admission(self):
-  from strategy import next_exit
+  from reverse_trade import reverse_net_exit,net_return
   for direction in ('up','down'):
    s=dict(S,direction=direction);original=plan(s,Q,1000,N)
    p,reason=plan_checked(s,Q,1000,N,reverse=True)
    self.assertIsNone(reason);self.assertEqual(p['sign'],-original['sign'])
-   self.assertAlmostEqual(p['stop'],p['entry']*(1-p['sign']*.003))
-   self.assertAlmostEqual(p['target'],p['entry']*(1+p['sign']*.003))
+   self.assertAlmostEqual(net_return(p,p['stop']*(1-p['sign']*.0005),.0006),-.003)
+   self.assertAlmostEqual(net_return(p,p['target']*(1-p['sign']*.0005),.0006),.003)
    self.assertEqual(p['entry'],(Q[2] if p['sign']==1 else Q[1])*(1+p['sign']*.0005))
    self.assertNotEqual(p['entry'],original['entry'])
    self.assertEqual(p['entry_model'],'market_bbo')
-   self.assertEqual(next_exit(p,p['target'],10,{}),'target')
-   self.assertEqual(next_exit(p,p['stop'],10,{}),'stop')
-   self.assertEqual(next_exit(p,p['entry'],15000,{}),'timeout')
+   for px,expected in ((p['target'],'target'),(p['stop'],'stop')):
+    quote=(N+1,px if p['sign']==1 else px-.01,px+.01 if p['sign']==1 else px,100,100,11)
+    self.assertEqual(reverse_net_exit(p,quote,10,.0006,.0005)[0],expected)
+    r=exit_plan(p,quote,N+1);self.assertEqual(r[0],expected)
+    self.assertAlmostEqual(r[2]/(p['entry']*p['qty']),.003 if expected=='target' else -.003)
+   self.assertEqual(reverse_net_exit(p,Q,15000,.0006,.0005)[0],'timeout')
    self.assertLessEqual(p['planned_risk'],2.5)
  def test_bridge(self):
   e=dict(exchange='binance',marketType='futures',symbol='TESTUSDT',direction='up',turnoverSource='observed_trades',decisionAt=N,activity=dict(stage='impulse',at=N-100,price=100),secret='not exported')

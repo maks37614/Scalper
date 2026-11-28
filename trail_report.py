@@ -20,7 +20,7 @@ def main():
             scanned+=1
             try:
                 p=json.loads(raw);data=decode(blob)
-                if p.get('entry_model')=='delayed_ioc_depth':
+                if p.get('entry_model')=='delayed_ioc_depth' or p.get('reverse_net_levels'):
                     skipped_ioc+=1;continue
                 result=evaluate(data,p)
                 key=(p.get('strategy','fixed'),p.get('fill_model','bbo'))

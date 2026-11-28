@@ -18,7 +18,7 @@ from polling import SnapshotCache, IdleGate
 from position_audit import PositionAudit
 from fast_impulse import live_candidate,DECISION_TTL
 from risk_budget import INITIAL,RISK,minimum_budget,daily_budget
-from reverse_trade import reverse_plan
+from reverse_trade import reverse_plan, reverse_net_exit
 from paper_execution import RuleCache,setting,order_qty,ioc,apply_entry,net_pnl
 
 NOW=lambda:int(time.time()*1000)
@@ -121,7 +121,7 @@ def exit_reason(p,q,now):
 
 def exit_plan(p,q,now,latched=None,book=None):
     _,bid,ask,bqty,aqty,_=q; sign=p['sign']; quote=bid if sign==1 else ask
-    reason=latched or exit_reason(p,q,now)
+    reason=latched or (reverse_net_exit(p,q,now-p['opened_at'],p.get('fee',FEE),SLIP,book)[0] if p.get('reverse_net_levels') else exit_reason(p,q,now))
     if not reason:return None
     if book is not None:
         fill=book.fill(sign==-1,p['qty'],SLIP)
@@ -275,6 +275,14 @@ async def session(s,ledger,pool=None):
     exit_arrival=None;exit_trigger_at=None
     route='cold';book=DepthBook(exchange,symbol) if DEPTH else None;depth_evidence=None;liquidity=None;impulse=None;opposing=None;support=None;shadow=None;risk_shadow=None;capture=None;position_audit=None;capture_end='observation_end'
     def quote_from(msg):return book.update(msg) if book is not None else parse_quote(exchange,symbol,msg)
+    def choose_exit(q,elapsed):
+        if not p.get('reverse_net_levels'):
+            return next_exit(p,q[1] if p['sign']==1 else q[2],elapsed,exit_state,fee,SLIP)
+        fill=ioc(q,book,p['sign']==-1,p['qty'],rule,SLIP,IOC_TOLERANCE) if EXECUTION else None
+        reason,value,source=reverse_net_exit(p,q,elapsed,fee,SLIP,book,fill,EXECUTION)
+        if reason:
+            depth_evidence['net_trigger']=dict(reason=reason,net_pct=value*100,source=source,elapsed_ms=elapsed)
+        return reason
     def evidence(q,now,position=None):
         result=assess(s,q,now,SLIP,position,book=book,fee=fee,reverse=REVERSE) or {}
         result['acquisition']=dict(trace,session_ms=round((time.monotonic()-started)*1000,2))
@@ -354,7 +362,7 @@ async def session(s,ledger,pool=None):
                 liquidity=LiquidityAudit(p['sign']);liquidity.update(book,time.monotonic())
                 depth_evidence['liquidity']=liquidity.summary()
             if EXECUTION:
-                latched=next_exit(p,q[1] if p['sign']==1 else q[2],0,exit_state,fee,SLIP)
+                latched=choose_exit(q,0)
                 if latched:
                     exit_arrival=time.monotonic()+EXIT_DELAY/1000;exit_trigger_at=q[0]
             if STRATEGY=='adaptive':
@@ -391,7 +399,7 @@ async def session(s,ledger,pool=None):
             mark=p['sign']*((q[1] if p['sign']==1 else q[2])/p['entry']-1)*10000
             best=max(best,mark);worst=min(worst,mark)
             quote=q[1] if p['sign']==1 else q[2]
-            latched=latched or next_exit(p,quote,elapsed,exit_state,fee,SLIP)
+            latched=latched or choose_exit(q,elapsed)
             if flow is not None:
                 flow_evidence=flow.snapshot(time.monotonic(),p['sign'])
                 if not latched and p['flow_exit_enabled'] and should_exit(flow_evidence,p,quote,exit_state['peak'],elapsed):latched='flow_reversal'
@@ -416,6 +424,7 @@ async def session(s,ledger,pool=None):
                     log('unresolved',symbol=symbol,reason='unresolved_exit_ioc',execution=depth_evidence['exit_execution']);return
                 result=(latched,fill['price'],net_pnl(p,fill,fee))
             else:
+                if p.get('reverse_net_levels') and not latched:continue
                 result=exit_plan(p,q,p['opened_at']+elapsed,latched,book)
             if result:
                 reason,price,net=result
@@ -503,7 +512,7 @@ async def main():
     stop=asyncio.Event()
     loop=asyncio.get_running_loop()
     for sig in (signal.SIGTERM,signal.SIGINT):loop.add_signal_handler(sig,stop.set)
-    log('startup',strategy=('reverse_exec_30_30_'+STRATEGY if EXECUTION else 'reverse_market_30_30_'+STRATEGY if REVERSE else STRATEGY),reverse=REVERSE,depth=DEPTH,shadow=SHADOW and not REVERSE,risk_shadow=RISK_SHADOW and not REVERSE,replay=REPLAY,flow_exit=FLOW_EXIT and STRATEGY=='adaptive' and not REVERSE,summary=ledger.summary());last_attempt=0.;last_status=0.;last_diag=0.;last_bridge=None
+    log('startup',strategy=('reverse_exec_net30_30_'+STRATEGY if EXECUTION else 'reverse_market_net30_30_'+STRATEGY if REVERSE else STRATEGY),reverse=REVERSE,depth=DEPTH,shadow=SHADOW and not REVERSE,risk_shadow=RISK_SHADOW and not REVERSE,replay=REPLAY,flow_exit=FLOW_EXIT and STRATEGY=='adaptive' and not REVERSE,summary=ledger.summary());last_attempt=0.;last_status=0.;last_diag=0.;last_bridge=None
     seen=set(); pending={}; initialized=False; idle_gate=IdleGate()
     try:
         while not stop.is_set():
@@ -534,7 +543,7 @@ async def main():
                     ledger.missed_if_available(s,'expired_without_attempt' if bridge_status=='ok' else 'bridge_unavailable')
                     pending.pop(key,None)
             if time.monotonic()-last_diag>=2 or bridge_status!=last_bridge:
-                ledger.diagnostics(at=now,strategy=('reverse_exec_30_30_'+STRATEGY if EXECUTION else 'reverse_market_30_30_'+STRATEGY if REVERSE else STRATEGY),reverse=REVERSE,depth=DEPTH,shadow=SHADOW and not REVERSE,risk_shadow=RISK_SHADOW and not REVERSE,replay=REPLAY,flow_exit=FLOW_EXIT and STRATEGY=='adaptive' and not REVERSE,bridge_status=bridge_status,bridge_at=bridge_at,source=source_meta,history_count=len(signals),fresh_count=len(valid),newest=newest,can_trade=not block and bridge_status=='ok',block_reason=block,quote_ready=pool.ready(),execution_rules=rules_ready,execution_enabled=EXECUTION,execution_fees=FEES if EXECUTION else {},execution_entry_delay_ms=ENTRY_DELAY if EXECUTION else None,execution_exit_delay_ms=EXIT_DELAY if EXECUTION else None)
+                ledger.diagnostics(at=now,strategy=('reverse_exec_net30_30_'+STRATEGY if EXECUTION else 'reverse_market_net30_30_'+STRATEGY if REVERSE else STRATEGY),reverse=REVERSE,depth=DEPTH,shadow=SHADOW and not REVERSE,risk_shadow=RISK_SHADOW and not REVERSE,replay=REPLAY,flow_exit=FLOW_EXIT and STRATEGY=='adaptive' and not REVERSE,bridge_status=bridge_status,bridge_at=bridge_at,source=source_meta,history_count=len(signals),fresh_count=len(valid),newest=newest,can_trade=not block and bridge_status=='ok',block_reason=block,quote_ready=pool.ready(),execution_rules=rules_ready,execution_enabled=EXECUTION,execution_fees=FEES if EXECUTION else {},execution_entry_delay_ms=ENTRY_DELAY if EXECUTION else None,execution_exit_delay_ms=EXIT_DELAY if EXECUTION else None)
                 last_diag=time.monotonic()
                 if bridge_status!=last_bridge:log('bridge',status=bridge_status);last_bridge=bridge_status
             if time.monotonic()-last_status>=60:

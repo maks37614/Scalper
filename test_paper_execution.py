@@ -46,6 +46,16 @@ class Tests(unittest.TestCase):
             self.assertAlmostEqual(p['stop_distance'],.003)
             self.assertEqual(p['strategy'],'reverse_exec_30_30_adaptive')
             self.assertAlmostEqual(p['arrival_stop_risk'],2*(sign*(101-p['stop']*(1-sign*.0005))+.0006*(101+p['stop']*(1-sign*.0005))))
+    def test_net_levels_rebased_on_arrival(self):
+        from reverse_trade import net_return
+        for sign in (1,-1):
+            plan=dict(sign=sign,entry=100,stop=99,target=101,planned_risk=2.5,strategy='reverse_market_net30_30_adaptive',original_plan={'entry':100},reverse_net_levels=True)
+            fill=dict(price=101.,filled_qty=2.,partial=False)
+            p=apply_entry(plan,fill,.0006,.0005,2.5,1000)
+            self.assertAlmostEqual(net_return(p,p['stop']*(1-sign*.0005),.0006),-.003)
+            self.assertAlmostEqual(net_return(p,p['target']*(1-sign*.0005),.0006),.003)
+            self.assertAlmostEqual(p['arrival_stop_risk'],101*2*.003)
+            self.assertEqual(p['strategy'],'reverse_exec_net30_30_adaptive')
     def test_missing_rules(self):
         self.assertIsNone(RuleCache().get('binance','TESTUSDT'))
 if __name__=='__main__':unittest.main()

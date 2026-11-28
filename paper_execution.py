@@ -117,7 +117,11 @@ def ioc(q,book,buy,requested,rule,slip,tolerance):
 def apply_entry(plan,fill,fee,slip,budget,equity):
     """A submitted IOC may fill worse; never silently discard a filled trade."""
     entry=fill['price'];qty=fill['filled_qty'];sign=plan['sign']
-    stop,target=reverse_levels(entry,sign) if plan.get('reverse_fixed_levels') else (plan['stop'],plan['target'])
+    if plan.get('reverse_net_levels'):
+        stop,target=reverse_levels(entry,sign,fee,slip)
+    elif plan.get('reverse_fixed_levels'):
+        stop=entry*(1-sign*.003);target=entry*(1+sign*.003)
+    else:stop,target=plan['stop'],plan['target']
     stopfill=stop*(1-sign*slip)
     risk=qty*(sign*(entry-stopfill)+fee*(entry+stopfill))
     return dict(plan,entry=entry,stop=stop,target=target,qty=qty,entry_fill=fill,fee=fee,
