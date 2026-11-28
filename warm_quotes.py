@@ -26,9 +26,9 @@ class WarmPool:
     def ready(self):
         return {e:e in self.slots and self.slots[e].state is State.OPEN for e in URLS}
     def take(self,e):
-        ws=self.slots.pop(e,None)
+        ws=self.slots.get(e)
         if ws is not None and ws.state is State.OPEN:
-            return ws
+            return self.slots.pop(e)
         return None
     async def maintain(self,e):
         delay=2

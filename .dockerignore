@@ -15,3 +15,5 @@
 !replay_report.py
 !performance.py
 !signal_diagnostics.py
+!health.py
+!quote_entry.py

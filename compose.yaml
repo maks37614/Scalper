@@ -12,6 +12,12 @@ services:
       SCALPER_DEPTH: ${SCALPER_DEPTH:-0}
       SCALPER_SHADOW: ${SCALPER_SHADOW:-1}
       SCALPER_REPLAY: ${SCALPER_REPLAY:-1}
+    healthcheck:
+      test: ["CMD", "python", "/app/health.py"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     mem_limit: 128m
     cpus: 0.35
     volumes:

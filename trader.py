@@ -11,6 +11,7 @@ from entry_audit import assess
 from shadow import Shadow, VARIANTS
 from replay_capture import Capture
 from signal_diagnostics import sanitize_source, timings, key as signal_key, valid_time
+from quote_entry import acquire, close_socket
 
 NOW=lambda:int(time.time()*1000)
 SIGNALS=Path(os.getenv('SIGNALS_FILE','/signals/signals.json'))
@@ -240,22 +241,17 @@ async def session(s,ledger,pool=None):
         if remaining<=0:
             ledger.record(s,'signal_expired');return
         async with asyncio.timeout(min(1,remaining)):
-            ws=pool.take(exchange) if pool else None
-            if ws is not None:
-                route='warm'
-                await ws.send(json.dumps(subscription(exchange,symbol,DEPTH)))
-            else:
-                stream=symbol.lower()+('@depth20@100ms' if DEPTH else '@bookTicker')
-                url=f'wss://fstream.binance.com/public/ws/{stream}' if exchange=='binance' else 'wss://stream.bybit.com/v5/public/linear'
-                ws=await connect(url,1)
-                if exchange=='bybit':await ws.send(json.dumps(subscription(exchange,symbol,DEPTH)))
-            while True:
-                msg=json.loads(await ws.recv())
-                if isinstance(msg,dict) and (msg.get('success') is False or 'code' in msg and 'msg' in msg):
-                    raise RuntimeError('subscription rejected')
-                q=quote_from(msg)
+            parse_route=None
+            def entry_parse(msg,attempt_route):
+                nonlocal book,parse_route
+                if attempt_route!=parse_route:
+                    book=DepthBook(exchange,symbol) if DEPTH else None
+                    parse_route=attempt_route
+                return quote_from(msg)
+            def accept(q):
                 now=NOW()
-                if q and fresh(q[0],now,1000) and q[0]>=s['signal_at']-250:break
+                return fresh(q[0],now,1000) and q[0]>=s['signal_at']-250
+            ws,q,route=await acquire(exchange,symbol,pool,time.monotonic()+min(1,remaining),connect,subscription,entry_parse,accept,DEPTH)
             current,status,_=read_signals(NOW())
             now=NOW()
             if status!='ok' or not any(signal_shape(x) and ident(x)==ident(s) and x==s for x in current):
@@ -359,17 +355,19 @@ async def session(s,ledger,pool=None):
     finally:
         end_ms=int((time.monotonic()-opened_monotonic)*1000) if opened_monotonic is not None else 0
         try:
-            if shadow is not None and shadow.pending():ledger.shadow_results(s,shadow.abort('unresolved_observation_end',end_ms))
+            try:
+                if shadow is not None and shadow.pending():ledger.shadow_results(s,shadow.abort('unresolved_observation_end',end_ms))
+            finally:
+                if capture is not None:
+                    try:
+                        if not ledger.save_replay(s,capture,end_ms,capture_end):log('replay_not_saved',symbol=symbol,reason='size_limit')
+                    except (sqlite3.Error,ValueError,OverflowError) as exc:log('replay_not_saved',symbol=symbol,reason=type(exc).__name__)
         finally:
-            if capture is not None:
-                try:
-                    if not ledger.save_replay(s,capture,end_ms,capture_end):log('replay_not_saved',symbol=symbol,reason='size_limit')
-                except (sqlite3.Error,ValueError,OverflowError) as exc:log('replay_not_saved',symbol=symbol,reason=type(exc).__name__)
-        if flow_task is not None:
-            flow_task.cancel();await asyncio.gather(flow_task,return_exceptions=True)
-        if ws is not None:
-            try:await ws.close()
-            except Exception:pass
+            try:
+                if flow_task is not None:
+                    flow_task.cancel();await asyncio.gather(flow_task,return_exceptions=True)
+            finally:
+                await close_socket(ws)
 
 def read_snapshot(now):
     try:

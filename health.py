@@ -1,0 +1,68 @@
+"""Read-only local diagnostics. Never opens Ledger or accesses private Hunter data."""
+import argparse
+import json
+import os
+import sqlite3
+import time
+from contextlib import closing
+from pathlib import Path
+
+
+def age(at,now):
+    return now-at if type(at) is int and 0<at<=now else None
+
+
+def inspect(db_path,signal_path,now=None,integrity=False):
+    now=int(time.time()*1000) if now is None else now
+    result={'at':now,'checks':{},'warnings':[]}
+    checks=result['checks'];warnings=result['warnings']
+    try:
+        with open(signal_path,'rb') as fh:raw=fh.read(65537)
+        if len(raw)>65536:raise ValueError('oversize')
+        doc=json.loads(raw)
+        if not isinstance(doc,dict) or not isinstance(doc.get('signals'),list):raise ValueError('invalid snapshot')
+        a=age(doc.get('bridge_at'),now)
+        status=doc.get('bridge_status')
+        allowed=('ok','starting','account_selection_required','account_disabled_or_missing','source_error')
+        checks['bridge']={'status':status if status in allowed else 'unknown','age_ms':a,'signals':len(doc['signals']),'ok':status=='ok' and a is not None and a<=3000}
+    except (OSError,ValueError,TypeError):
+        checks['bridge']={'ok':False,'status':'unavailable'}
+    try:
+        uri=Path(db_path).resolve().as_uri()+'?mode=ro'
+        with closing(sqlite3.connect(uri,uri=True,timeout=1)) as db:
+            db.execute('PRAGMA query_only=ON')
+            db.execute('BEGIN')
+            row=db.execute("SELECT value FROM diagnostics WHERE key='runtime'").fetchone()
+            runtime=json.loads(row[0]) if row else {}
+            if not isinstance(runtime,dict):raise ValueError('bad runtime')
+            a=age(runtime.get('at'),now)
+            checks['trader']={'ok':a is not None and a<=6000,'heartbeat_age_ms':a,'can_trade':runtime.get('can_trade') is True}
+            reason=runtime.get('block_reason')
+            if reason in ('session_busy','unresolved_halt','position_open','daily_risk_halt','cooldown','attempt_cooldown'):checks['trader']['block_reason']=reason
+            ready=runtime.get('quote_ready')
+            checks['warm_sockets']={e:bool(isinstance(ready,dict) and ready.get(e) is True and checks['trader']['ok']) for e in ('binance','bybit')}
+            active,unresolved,resolved=db.execute("SELECT count(CASE WHEN closed IS NULL THEN 1 END),count(CASE WHEN reason LIKE 'unresolved%' THEN 1 END),count(net) FROM trades").fetchone()
+            checks['ledger']={'ok':True,'active':active,'unresolved':unresolved,'resolved':resolved}
+            if active>1:warnings.append('multiple_active_positions')
+            if unresolved:warnings.append('unresolved_trades_block_entries')
+            if integrity:
+                good=all(r[0]=='ok' for r in db.execute('PRAGMA quick_check'))
+                checks['ledger']['integrity_ok']=good
+                checks['ledger']['ok']=good
+    except (sqlite3.Error,OSError,ValueError,TypeError,AttributeError):
+        checks['ledger']={'ok':False,'status':'unavailable'}
+    result['healthy']=all(checks.get(k,{}).get('ok') is True for k in ('bridge','trader','ledger')) and 'multiple_active_positions' not in warnings
+    result['entry_ready']=result['healthy'] and not warnings and checks['trader']['can_trade']
+    return result
+
+
+def main():
+    parser=argparse.ArgumentParser()
+    parser.add_argument('--db',default=os.getenv('TRADER_DB','/data/trader.sqlite3'))
+    parser.add_argument('--signals',default=os.getenv('SIGNALS_FILE','/signals/signals.json'))
+    parser.add_argument('--integrity',action='store_true')
+    args=parser.parse_args()
+    result=inspect(args.db,args.signals,integrity=args.integrity)
+    print(json.dumps(result,indent=2,allow_nan=False))
+    raise SystemExit(0 if result['healthy'] else 1)
+if __name__=='__main__':main()
