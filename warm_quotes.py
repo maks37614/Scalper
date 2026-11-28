@@ -21,6 +21,7 @@ class WarmPool:
     def __init__(self):
         self.slots = {}
         self.tasks = []
+        self.wake = {e:asyncio.Event() for e in URLS}
     def start(self):
         self.tasks = [asyncio.create_task(self.maintain(e)) for e in URLS]
     def ready(self):
@@ -28,7 +29,9 @@ class WarmPool:
     def take(self,e):
         ws=self.slots.get(e)
         if ws is not None and ws.state is State.OPEN:
-            return self.slots.pop(e)
+            leased=self.slots.pop(e)
+            self.wake[e].set()
+            return leased
         return None
     async def maintain(self,e):
         delay=2
@@ -36,11 +39,13 @@ class WarmPool:
             ws=None
             try:
                 ws=await connect(URLS[e])
+                self.wake[e].clear()
                 self.slots[e]=ws
                 delay=2
                 started=ping_at=time.monotonic()
                 while self.slots.get(e) is ws and ws.state is State.OPEN:
-                    await asyncio.sleep(.5)
+                    try:await asyncio.wait_for(self.wake[e].wait(),timeout=.5)
+                    except TimeoutError:pass
                     if self.slots.get(e) is not ws: break
                     if e=='bybit' and time.monotonic()-ping_at>=18:
                         # The idle connection has no subscriptions. Application-level heartbeat.
@@ -51,6 +56,7 @@ class WarmPool:
                         if ping_at-started>=90: break
                 if self.slots.get(e) is not ws:
                     ws=None
+                    continue
             except asyncio.CancelledError:
                 raise
             except Exception:

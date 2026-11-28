@@ -3,36 +3,57 @@ import asyncio
 import json
 import time
 
-async def close_socket(ws):
+async def close_socket(ws,timeout=.3):
     if ws is not None:
-        try:await asyncio.wait_for(ws.close(),.3)
-        except Exception:pass
+        try:await asyncio.wait_for(ws.close(),timeout)
+        except (Exception,asyncio.CancelledError):
+            transport=getattr(ws,'transport',None)
+            if transport is not None:transport.abort()
+            if asyncio.current_task().cancelling():raise asyncio.CancelledError
 
-async def acquire(exchange,symbol,pool,deadline,connector,subscription,parse,accept,depth=False):
+async def acquire(exchange,symbol,pool,deadline,connector,subscription,parse,accept,depth=False,trace=None):
+    trace={} if trace is None else trace
+    started=time.monotonic()
     warm=pool.take(exchange) if pool else None
+    trace['warm_available']=warm is not None
     routes=('warm','cold') if warm is not None else ('cold',)
     for route in routes:
         ws=warm if route=='warm' else None
         handed=False
+        trace['route']=route
+        route_started=time.monotonic()
         try:
             remaining=deadline-time.monotonic()
+            trace['phase']='deadline'
             if remaining<=0:raise TimeoutError('entry deadline')
-            # Keep time for a direct connection if an idle socket is broken.
-            async with asyncio.timeout(min(.35,remaining) if route=='warm' else remaining):
+            # A failed warm route must leave time for a direct connection.
+            budget=min(.25,remaining) if route=='warm' else remaining
+            route_deadline=min(deadline,route_started+budget)
+            async with asyncio.timeout_at(route_deadline):
                 if ws is None:
+                    trace['phase']='connect'
                     stream=symbol.lower()+('@depth20@100ms' if depth else '@bookTicker')
                     url=f'wss://fstream.binance.com/public/ws/{stream}' if exchange=='binance' else 'wss://stream.bybit.com/v5/public/linear'
-                    ws=await connector(url,remaining)
+                    ws=await connector(url,max(0.,route_deadline-time.monotonic()))
+                    trace['connect_ms']=round((time.monotonic()-route_started)*1000,2)
                 if route=='warm' or exchange=='bybit':
+                    trace['phase']='subscribe'
                     await ws.send(json.dumps(subscription(exchange,symbol,depth)))
+                trace['phase']='quote'
                 while True:
                     msg=json.loads(await ws.recv())
                     if isinstance(msg,dict) and (msg.get('success') is False or 'code' in msg and 'msg' in msg):raise RuntimeError('subscription rejected')
                     q=parse(msg,route)
+                    if time.monotonic()>=route_deadline:raise TimeoutError('quote after deadline')
                     if q is not None and accept(q):
+                        if time.monotonic()>=route_deadline:raise TimeoutError('quote after deadline')
+                        trace.update(phase='accepted',quote_ms=round((time.monotonic()-started)*1000,2))
                         handed=True;return ws,q,route
-        except Exception:
+        except Exception as exc:
+            trace['error']=type(exc).__name__
             if route=='cold':raise
+            trace['warm_failure_phase']=trace['phase']
+            trace['warm_failure_ms']=round((time.monotonic()-route_started)*1000,2)
         finally:
-            if not handed:await close_socket(ws)
+            if not handed:await close_socket(ws,min(.05,max(.001,deadline-time.monotonic())))
     raise TimeoutError('no entry quote')

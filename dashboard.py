@@ -125,7 +125,7 @@ def read_stats():
                 FROM shadow_results s JOIN paired p ON s.id=p.id GROUP BY s.variant ORDER BY s.variant
             """,(int(time.time()*1000)-7*86400000,))]
         except sqlite3.OperationalError:pass
-        stats['entry_groups']=[];stats['entry_rejections']=[];stats['impulse_groups']=[];stats['context_groups']=[];stats['context_rejections']=[];stats['book_groups']=[];stats['book_rejections']=[];stats['potential_groups']=[];stats['continuation_groups']=[]
+        stats['entry_groups']=[];stats['entry_rejections']=[];stats['impulse_groups']=[];stats['context_groups']=[];stats['context_rejections']=[];stats['book_groups']=[];stats['book_rejections']=[];stats['potential_groups']=[];stats['continuation_groups']=[];stats['acquisition_groups']=[]
         try:
             entries={r['id']:json.loads(r['evidence']) for r in conn.execute('SELECT * FROM entry_metrics WHERE id IN (SELECT id FROM trades ORDER BY opened DESC LIMIT 50)')}
             for row in rows:row['entry_audit']=entries.get(row['id'],{})
@@ -214,12 +214,24 @@ def read_stats():
                 FROM entry_metrics e JOIN trades t ON e.id=t.id LEFT JOIN depth_metrics d ON d.id=t.id
                 WHERE e.at>=? GROUP BY label,route,strategy,model,flow_exit ORDER BY route,strategy,model,flow_exit,label
             """,(int(time.time()*1000)-7*86400000,))]
+            stats['acquisition_groups']=[dict(r) for r in conn.execute("""
+                SELECT o.exchange,o.outcome,
+                coalesce(json_extract(e.evidence,'$.acquisition.route'),'none') AS route,
+                coalesce(json_extract(e.evidence,'$.acquisition.phase'),'unknown') AS phase,
+                count(*) AS n,avg(json_extract(e.evidence,'$.acquisition.session_ms')) AS session_ms,
+                avg(json_extract(e.evidence,'$.acquisition.quote_ms')) AS quote_ms,
+                avg(json_extract(e.evidence,'$.acquisition.connect_ms')) AS connect_ms,
+                count(json_extract(e.evidence,'$.acquisition.warm_failure_phase')) AS fallback
+                FROM entry_metrics e JOIN outcomes o ON e.id=o.id
+                WHERE e.at>=? AND json_type(e.evidence,'$.acquisition')='object'
+                GROUP BY o.exchange,o.outcome,route,phase ORDER BY n DESC
+            """,(int(time.time()*1000)-7*86400000,))]
             stats['entry_rejections']=[dict(r) for r in conn.execute("""
                 SELECT o.outcome,count(*) AS n,
                        avg(json_extract(e.evidence,'$.decision_age_ms')) AS age,
                        avg(json_extract(e.evidence,'$.mid_move_bps')) AS drift
                 FROM entry_metrics e JOIN outcomes o ON o.id=e.id
-                WHERE e.at>=? AND NOT EXISTS (SELECT 1 FROM trades t WHERE t.id=e.id)
+                WHERE e.at>=? AND json_type(e.evidence,'$.quote_age_ms') IN ('integer','real') AND NOT EXISTS (SELECT 1 FROM trades t WHERE t.id=e.id)
                 GROUP BY o.outcome ORDER BY n DESC
             """,(int(time.time()*1000)-7*86400000,))]
         except sqlite3.OperationalError:pass
@@ -303,6 +315,8 @@ def render():
         table += audit_table(('Маршрут','Стан','Причина відхилення','Кількість'),[(r['route'],r['label'],r['outcome'],r['n']) for r in s['context_rejections']])
         table += '<h2>Стан імпульсу на вході (7 днів)</h2><p>Експериментальні ознаки за завершеними вікнами публічних угод, не прогноз і не фільтр. Прискорення порівнює останні 5 секунд з попередніми 10; missing — недостатні дані. Результати лише для прийнятих угод; невідомий PnL виключений.</p>'
         table += audit_table(('Стратегія','Модель','Стан','Угоди','Відомий PnL','Сер. PnL','Win rate %','Сер. темп'),[(r['strategy'],r['model'],r['label'],r['n'],r['resolved'],number(r['mean_net']),number(100*r['wins']/r['resolved']) if r['resolved'] else '—',number(r['pace'])) for r in s['impulse_groups']])
+        table += '<h2>Швидкість отримання котирування (7 днів)</h2><p>Warm — готове з’єднання; cold — нове. Фаза connect/subscribe/quote показує, де зупинилася спроба. Час котирування — лише успішне отримання; час сесії — до фіксації рішення/помилки, без гарантії реального виконання. Fallback — невдала warm-спроба.</p>'
+        table += audit_table(('Біржа','Результат','WS','Фаза','Кількість','Сер. сесія мс','Сер. котирування мс','Сер. connect мс','Fallback'),[(r['exchange'],r['outcome'],r['route'],r['phase'],r['n'],number(r['session_ms']),number(r['quote_ms']),number(r['connect_ms']),r['fallback']) for r in s['acquisition_groups']])
         table += '<h2>Відхилені входи з отриманою ціною (7 днів)</h2>'
         table += audit_table(('Причина','Кількість','Сер. вік мс','Сер. рух mid bps'),[(r['outcome'],r['n'],number(r['age']),number(r['drift'])) for r in s['entry_rejections']])
         table += '<h2>Паралельні сценарії виходу (7 днів)</h2><p>Однаковий прийнятий вхід і розмір позиції. Не окремі рахунки; ризик варіантів різний. Порівняння PnL лише на спільних сигналах, де всі 4 виходи відомі.</p>'

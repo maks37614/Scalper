@@ -1,4 +1,5 @@
 import unittest
+import asyncio
 import time
 from quote_entry import acquire
 
@@ -30,4 +31,24 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         async def connect(*a):raise AssertionError('unnecessary')
         with self.assertRaises(TimeoutError):await acquire('binance','XUSDT',Pool(warm),time.monotonic()-1,connect,sub,parse,bool)
         self.assertTrue(warm.closed)
+    async def test_trace_fallback(self):
+        warm=Socket(True);cold=Socket();trace={}
+        async def connect(*a):return cold
+        await acquire('binance','XUSDT',Pool(warm),time.monotonic()+1,connect,sub,parse,bool,trace=trace)
+        self.assertEqual((trace['route'],trace['phase'],trace['warm_failure_phase']),('cold','accepted','subscribe'))
+        self.assertGreaterEqual(trace['quote_ms'],0)
+    async def test_late_parse_not_admitted(self):
+        cold=Socket();trace={}
+        async def connect(*a):return cold
+        def slow(m,r):time.sleep(.04);return 1
+        with self.assertRaises(TimeoutError):
+            await acquire('binance','XUSDT',None,time.monotonic()+.02,connect,sub,slow,bool,trace=trace)
+        self.assertTrue(cold.closed)
+        self.assertEqual(trace['phase'],'quote')
+    async def test_connect_timeout_phase(self):
+        trace={}
+        async def connect(*a):await asyncio.sleep(.1)
+        with self.assertRaises(TimeoutError):
+            await acquire('binance','XUSDT',None,time.monotonic()+.02,connect,sub,parse,bool,trace=trace)
+        self.assertEqual(trace['phase'],'connect')
 if __name__=='__main__':unittest.main()

@@ -253,9 +253,13 @@ def log(event,**kwargs): print(json.dumps(dict(event=event,at=NOW(),**kwargs),al
 
 async def session(s,ledger,pool=None):
     p=None; opened=False; finalized=False; ws=None; best=worst=None; opened_monotonic=None; latched=None; depth_deadline=None; exit_state={}; flow=None; flow_task=None; flow_evidence=None
-    started=time.monotonic(); exchange=s['exchange']; symbol=s['symbol']
+    started=time.monotonic(); trace={}; exchange=s['exchange']; symbol=s['symbol']
     route='cold';book=DepthBook(exchange,symbol) if DEPTH else None;depth_evidence=None;liquidity=None;impulse=None;opposing=None;support=None;shadow=None;risk_shadow=None;capture=None;position_audit=None;capture_end='observation_end'
     def quote_from(msg):return book.update(msg) if book is not None else parse_quote(exchange,symbol,msg)
+    def evidence(q,now,position=None):
+        result=assess(s,q,now,SLIP,position,book=book,fee=FEE) or {}
+        result['acquisition']=dict(trace,session_ms=round((time.monotonic()-started)*1000,2))
+        return result
     try:
         remaining=(s['decision_at']+DECISION_TTL-NOW())/1000
         if remaining<=0:
@@ -271,24 +275,24 @@ async def session(s,ledger,pool=None):
             def accept(q):
                 now=NOW()
                 return fresh(q[0],now,1000) and q[0]>=s['signal_at']-250
-            ws,q,route=await acquire(exchange,symbol,pool,time.monotonic()+min(1,remaining),connect,subscription,entry_parse,accept,DEPTH)
+            ws,q,route=await acquire(exchange,symbol,pool,time.monotonic()+min(1,remaining),connect,subscription,entry_parse,accept,DEPTH,trace=trace)
             current,status,_=read_signals(NOW())
             now=NOW()
             if status!='ok' or not any(signal_shape(x) and ident(x)==ident(s) and x==s for x in current):
-                ledger.record(s,'signal_withdrawn',assess(s,q,now,SLIP,book=book,fee=FEE));return
+                ledger.record(s,'signal_withdrawn',evidence(q,now));return
             if not ledger.can_trade(now):
-                ledger.record(s,'risk_or_position_block',assess(s,q,now,SLIP,book=book,fee=FEE));return
+                ledger.record(s,'risk_or_position_block',evidence(q,now));return
             p,rejection=plan_checked(s,q,ledger.equity(),now,ledger.remaining_risk(now),STRATEGY,book)
             if not p:
-                ledger.record(s,rejection,assess(s,q,now,SLIP,book=book,fee=FEE));log('rejected_quote',symbol=symbol,reason=rejection,route=route);return
+                ledger.record(s,rejection,evidence(q,now));log('rejected_quote',symbol=symbol,reason=rejection,route=route);return
             admission_now=NOW()
             if not eligible(s,admission_now):
-                ledger.record(s,'signal_expired',assess(s,q,admission_now,SLIP,p,book=book,fee=FEE));return
+                ledger.record(s,'signal_expired',evidence(q,admission_now,p));return
             if not fresh(q[0],admission_now,1000):
-                ledger.record(s,'quote_stale',assess(s,q,admission_now,SLIP,p,book=book,fee=FEE));return
+                ledger.record(s,'quote_stale',evidence(q,admission_now,p));return
             now=admission_now;p['opened_at']=now
             p['flow_exit_enabled']=FLOW_EXIT and STRATEGY=='adaptive'
-            ledger.open(s,p,route,q[0],assess(s,q,now,SLIP,p,book=book,fee=FEE),SHADOW);opened=True;opened_monotonic=time.monotonic()
+            ledger.open(s,p,route,q[0],evidence(q,now,p),SHADOW);opened=True;opened_monotonic=time.monotonic()
             if SHADOW:shadow=Shadow(p)
             if RISK_SHADOW:
                 risk_shadow=RiskShadow(s,q,book,FEE,SLIP)
@@ -386,8 +390,8 @@ async def session(s,ledger,pool=None):
         elif finalized:
             log('shadow_interrupted',symbol=symbol,error=type(exc).__name__)
         else:
-            ledger.record(s,'no_fill_'+type(exc).__name__)
-            log('no_fill',symbol=symbol,error=type(exc).__name__,route=route,elapsed_ms=int((time.monotonic()-started)*1000))
+            ledger.record(s,'no_fill_'+type(exc).__name__,dict(scanner_route=s.get('scanner_route','legacy'),acquisition=dict(trace,session_ms=round((time.monotonic()-started)*1000,2))))
+            log('no_fill',symbol=symbol,error=type(exc).__name__,route=trace.get('route',route),phase=trace.get('phase','unknown'),elapsed_ms=int((time.monotonic()-started)*1000))
     finally:
         end_ms=int((time.monotonic()-opened_monotonic)*1000) if opened_monotonic is not None else 0
         try:
@@ -485,7 +489,7 @@ async def main():
                         for other in valid:
                             if ident(other)!=ident(s):ledger.missed_if_available(other,'session_busy')
                         task=asyncio.create_task(session(s,ledger,pool));break
-            await asyncio.sleep(.1)
+            await asyncio.sleep(.025 if not block else .1)
     finally:
         try:
             if task is not None:

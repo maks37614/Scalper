@@ -189,11 +189,13 @@ def publish(path,signals,status,meta,previous_seen=None):
 class Scanner:
     def __init__(self):
         self.catalogs={};self.shards={};self.tapes={};self.candidates={}
+        self.changed=asyncio.Event()
         self.detected=0;self.micro_counts={100:0,250:0,500:0};self.stale_events=0;self.reconnects=0;self.catalog_errors=0
 
     def clear(self,exchange,symbols):
         for s in symbols:
             self.tapes.pop((exchange,s),None);self.candidates.pop((exchange,s),None)
+        self.changed.set()
 
     async def stream(self,exchange,symbols,index):
         scope=(exchange,index);allowed=set(symbols);delay=1
@@ -224,6 +226,7 @@ class Scanner:
                                 tape=self.tapes.get(key)
                                 if tape is not None and at>tape.last_at:
                                     self.tapes.pop(key,None);self.candidates.pop(key,None)
+                                    self.changed.set()
                                 continue
                             self.shards[scope]=(len(symbols),now)
                             tape=self.tapes.get(key)
@@ -233,6 +236,7 @@ class Scanner:
                                 self.detected+=1
                                 if 'micro_window' in candidate:self.micro_counts[candidate['micro_window']['window_ms']]+=1
                                 self.candidates[key]=candidate
+                                self.changed.set()
                         # Yield even while the websocket queue is continuously full.
                         await asyncio.sleep(0)
             except asyncio.CancelledError:raise
@@ -291,11 +295,16 @@ async def main():
     last=0;previous=None;seen={}
     try:
         while True:
+            scanner.changed.clear()
             signals,status,meta=scanner.snapshot(NOW())
             signature=(status,tuple((s['exchange'],s['symbol'],s['signal_at']) for s in signals))
             if signature!=previous or time.monotonic()-last>=.8:
                 seen=publish(path,signals,status,meta,seen);previous=signature;last=time.monotonic()
-            await asyncio.sleep(.1)
+            # Wake immediately on a new candidate, with a 20ms minimum interval
+            # to coalesce bursts and bound file writes. Idle heartbeat is unchanged.
+            await asyncio.sleep(.02)
+            try:await asyncio.wait_for(scanner.changed.wait(),timeout=.08)
+            except TimeoutError:pass
             for task in tasks:
                 if task.done():task.result();raise RuntimeError('exchange task stopped')
     finally:
