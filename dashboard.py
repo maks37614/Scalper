@@ -39,6 +39,11 @@ def read_stats():
             FROM trades ORDER BY opened DESC LIMIT 50
         """)]
         try:
+            metrics={r['id']:dict(r) for r in conn.execute('SELECT * FROM execution_metrics WHERE id IN (SELECT id FROM trades ORDER BY opened DESC LIMIT 50)')}
+            ids=[r[0] for r in conn.execute('SELECT id FROM trades ORDER BY opened DESC LIMIT 50')]
+            for row,key in zip(rows,ids):row['execution']=metrics.get(key,{})
+        except sqlite3.OperationalError:pass
+        try:
             runtime=conn.execute("SELECT value FROM diagnostics WHERE key='runtime'").fetchone()
             stats['runtime']=json.loads(runtime[0]) if runtime else {}
             stats['outcomes']=[dict(r) for r in conn.execute('SELECT outcome,count(*) AS n FROM outcomes WHERE at>=? GROUP BY outcome',(int(time.time()*1000)-7*86400000,))]
@@ -59,8 +64,8 @@ def render():
             ('Невизначені виходи', s['unresolved']),
         ]
         runtime=s['runtime']; now=int(time.time()*1000); heartbeat=runtime.get('at',0); newest=runtime.get('newest') or {}
-        metrics.extend([('Стан бота','Активний' if 0<=now-heartbeat<=25000 else 'Немає свіжих даних'),('Hunter Bridge',runtime.get('bridge_status','—')),('Сигналів в історії',runtime.get('history_count','—')),('Свіжі на момент перевірки',runtime.get('fresh_count','—')),('Останній сигнал',newest.get('symbol','—')),('Час рішення UTC',timestamp(newest.get('decision_at'))),('Спроби за 7 днів',sum(x['n'] for x in s['outcomes']))])
-        ready=runtime.get('quote_ready',{})
+        metrics.extend([('Стан бота','Активний' if 0<=now-heartbeat<=6000 else 'Немає свіжих даних'),('Hunter Bridge',runtime.get('bridge_status','—')),('Сигналів в історії',runtime.get('history_count','—')),('Свіжі на момент перевірки',runtime.get('fresh_count','—')),('Останній сигнал',newest.get('symbol','—')),('Час рішення UTC',timestamp(newest.get('decision_at'))),('Спроби за 7 днів',sum(x['n'] for x in s['outcomes']))])
+        ready=runtime.get('quote_ready',{}) if 0<=now-heartbeat<=6000 else {}
         metrics.extend([('Binance WS','Готовий' if ready.get('binance') else 'Немає резерву'),('Bybit WS','Готовий' if ready.get('bybit') else 'Немає резерву'),('Нові сигнали (7 днів)',sum(x['n'] for x in s['observations'])),('Блокування',runtime.get('block_reason') or '—')])
         notice = 'Нові входи заблоковано: є невизначений вихід.' if s['unresolved'] else 'Тільки завершені угоди з відомим результатом враховано в PnL. Стан процесу перевіряється через Docker.'
         cards = ''.join(f'<div class="metric"><small>{esc(k)}</small><strong>{esc(v)}</strong></div>' for k,v in metrics)
@@ -68,12 +73,13 @@ def render():
         for trade in trades:
             signal = json.loads(trade['signal'])
             p = json.loads(trade['position'])
+            execution=trade.get('execution',{})
             values = [timestamp(trade['opened']),signal.get('exchange',''),signal.get('symbol',''),
                       'LONG' if signal.get('direction')=='up' else 'SHORT',
                       number(p.get('entry'),8),number(p.get('stop'),8),number(p.get('target'),8),
-                      number(trade['exit'],8),trade['reason'] or 'open',number(trade['net'])]
+                      number(trade['exit'],8),trade['reason'] or 'open',number(trade['net']),execution.get('route','—'),execution.get('decision_age_ms','—'),number(execution.get('best_bps')),number(execution.get('worst_bps')),execution.get('hold_ms') if execution.get('hold_ms') is not None else '—']
             rows.append('<tr>'+''.join(f'<td>{esc(v)}</td>' for v in values)+'</tr>')
-        table = '<div class="scroll"><table><thead><tr>' + ''.join(f'<th>{h}</th>' for h in ('Час UTC','Біржа','Монета','Сторона','Вхід','SL','TP','Вихід','Причина','PnL USDT')) + '</tr></thead><tbody>' + (''.join(rows) or '<tr><td colspan="10">Угод ще немає.</td></tr>') + '</tbody></table></div>'
+        table = '<div class="scroll"><table><thead><tr>' + ''.join(f'<th>{h}</th>' for h in ('Час UTC','Біржа','Монета','Сторона','Вхід','SL','TP','Вихід','Причина','PnL USDT','WS','Вхід мс','MFE bps','MAE bps','Утримання мс')) + '</tr></thead><tbody>' + (''.join(rows) or '<tr><td colspan="15">Угод ще немає.</td></tr>') + '</tbody></table></div>'
         table += '<h2>Результати спроб (7 днів)</h2><p>'+esc(' · '.join(str(x['outcome'])+': '+str(x['n']) for x in s['outcomes']) or 'Спроб ще немає.')+'</p>'
         table += '<h2>Спостережені сигнали (7 днів)</h2><p>'+esc(' · '.join(str(x['reason'])+': '+str(x['n']) for x in s['observations']) or 'Нових сигналів ще немає.')+'</p>'
         status = 200

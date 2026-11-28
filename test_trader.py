@@ -1,5 +1,5 @@
 import unittest,tempfile,os
-from trader import eligible,plan,plan_checked,exit_plan,parse_quote,Ledger,signal_shape
+from trader import eligible,plan,plan_checked,exit_plan,parse_quote,Ledger,signal_shape,process_lock
 from warm_quotes import subscription
 from bridge import extract
 N=1800000000000
@@ -43,6 +43,26 @@ class Test(unittest.TestCase):
   with tempfile.TemporaryDirectory() as d:
    l=Ledger(os.path.join(d,'db'));l.observe(S,N,'available');l.observe(S,N+1,'session_busy');l.observed_outcome(S,'attempted')
    self.assertEqual(l.db.execute('SELECT reason FROM observations').fetchall(),[('attempted',)]);l.db.close()
+ def test_atomic_outcome_and_metrics(self):
+  with tempfile.TemporaryDirectory() as d:
+   l=Ledger(os.path.join(d,'db'));p=plan(S,Q,1000,N)
+   l.open(S,p,'warm',N)
+   self.assertEqual(l.db.execute('SELECT outcome FROM outcomes').fetchone()[0],'entry')
+   self.assertTrue(l.close(S,'stop',p['stop'],-2.5,(4.,-30.,1000)))
+   self.assertFalse(l.close(S,'target',p['target'],10.))
+   self.assertEqual(l.db.execute('SELECT outcome FROM outcomes').fetchone()[0],'stop')
+   self.assertEqual(l.db.execute('SELECT route,hold_ms FROM execution_metrics').fetchone(),('warm',1000));l.db.close()
+ def test_process_lock(self):
+  with tempfile.TemporaryDirectory() as d:
+   path=os.path.join(d,'db');fd=process_lock(path)
+   try:
+    with self.assertRaises(BlockingIOError):process_lock(path)
+   finally:os.close(fd)
+   os.close(process_lock(path))
+ def test_recovery_outcome(self):
+  with tempfile.TemporaryDirectory() as d:
+   path=os.path.join(d,'db');l=Ledger(path);l.open(S,plan(S,Q,1000,N));l.db.close();l=Ledger(path)
+   self.assertEqual(l.db.execute('SELECT outcome FROM outcomes').fetchone()[0],'unresolved_restart');l.db.close()
 if __name__=='__main__':unittest.main()
 
 

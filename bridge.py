@@ -10,7 +10,7 @@ def extract(raw, owner=''):
         users = [v for v in raw.values() if isinstance(v,dict) and isinstance(v.get('config'),dict) and v['config'].get('enabled') is True]
         if len(users)!=1: return []
         user=users[0]
-    if not isinstance(user,dict) or user.get('config',{}).get('enabled') is not True: return []
+    if not isinstance(user,dict) or not isinstance(user.get('config'),dict) or user['config'].get('enabled') is not True: return []
     result=[]
     history=user.get('history',[])
     if not isinstance(history,list): raise ValueError('invalid history')
@@ -22,7 +22,9 @@ def extract(raw, owner=''):
         symbol=e.get('symbol','')
         if not isinstance(symbol,str) or not re.fullmatch(r'[A-Z0-9]{1,32}USDT',symbol): continue
         at,decision,price=a.get('at'),e.get('decisionAt'),a.get('price')
-        if type(at) is not int or type(decision) is not int or not 0<at<=decision or type(price) not in (int,float) or not math.isfinite(price) or price<=0: continue
+        try:
+            if type(at) is not int or type(decision) is not int or not 0<at<=decision or type(price) not in (int,float) or not math.isfinite(price) or price<=0: continue
+        except OverflowError:continue
         result.append(dict(exchange=e['exchange'],symbol=symbol,direction=e['direction'],signal_at=at,decision_at=decision,price=price))
     return result
 
@@ -37,7 +39,7 @@ def publish(dst, signals, status='ok'):
 def main():
     source,dst=map(Path,sys.argv[1:3]); owner=os.environ.get('HUNTER_USER_ID','')
     dst.parent.mkdir(parents=True,exist_ok=True); publish(dst,[],'starting')
-    previous=None; signals=[]; status='starting'; last_publish=0.; pinned=owner; reported=None
+    previous=None; signals=[]; status='starting'; last_publish=0.; pinned=owner; reported=None; published_status=None
     while True:
         try:
             st=source.stat(); signature=(st.st_ino,st.st_mtime_ns,st.st_size)
@@ -51,12 +53,12 @@ def main():
                 elif not pinned or pinned not in enabled: signals=[]; status='account_disabled_or_missing'
                 else: signals=extract(raw,pinned); status='ok'
                 previous=signature
-                publish(dst,signals,status); last_publish=time.monotonic()
+                publish(dst,signals,status); last_publish=time.monotonic(); published_status=status
         except (OSError,ValueError,TypeError,AttributeError,OverflowError):
             signals=[]; status='source_error'; previous=None
         if status!=reported:
             print('Hunter bridge: '+status,flush=True); reported=status
-        if time.monotonic()-last_publish>=1 or status=='source_error':
-            publish(dst,signals,status); last_publish=time.monotonic()
+        if time.monotonic()-last_publish>=1 or status!=published_status:
+            publish(dst,signals,status); last_publish=time.monotonic(); published_status=status
         time.sleep(.15)
 if __name__=='__main__': main()
