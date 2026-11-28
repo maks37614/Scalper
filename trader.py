@@ -22,7 +22,7 @@ def process_lock(path):
     return fd
 
 def signal_shape(s):
-    return isinstance(s,dict) and s.get('exchange') in ('binance','bybit') and s.get('direction') in ('up','down') and isinstance(s.get('symbol'),str) and bool(re.fullmatch(r'[A-Z0-9]{1,32}USDT',s['symbol'])) and pos(s.get('price')) and type(s.get('signal_at')) is int and type(s.get('decision_at')) is int and 0<s['signal_at']<=s['decision_at']
+    return isinstance(s,dict) and s.get('exchange') in ('binance','bybit') and s.get('direction') in ('up','down') and isinstance(s.get('symbol'),str) and bool(re.fullmatch(r'[A-Z0-9]{1,32}USDT',s['symbol'])) and pos(s.get('price')) and type(s.get('signal_at')) is int and type(s.get('decision_at')) is int and 0<s['signal_at']<=s['decision_at']<=9999999999999
 
 def eligible(s,now):
     return signal_shape(s) and fresh(s['decision_at'],now,1000) and fresh(s['signal_at'],now,2500)
@@ -63,9 +63,13 @@ def plan_checked(s,q,equity,now,risk_budget=None):
     if qty>(aqty if sign==1 else bqty): return None,'entry_depth'
     return dict(entry=entry,stop=stop,target=target,qty=qty,sign=sign,opened_at=now),None
 
-def exit_plan(p,q,now):
+def exit_reason(p,q,now):
+    sign=p['sign'];quote=q[1] if sign==1 else q[2]
+    return 'stop' if sign*(quote-p['stop'])<=0 else 'target' if sign*(quote-p['target'])>=0 else 'timeout' if now-p['opened_at']>=MAX_HOLD else None
+
+def exit_plan(p,q,now,latched=None):
     _,bid,ask,bqty,aqty,_=q; sign=p['sign']; quote=bid if sign==1 else ask
-    reason='stop' if sign*(quote-p['stop'])<=0 else 'target' if sign*(quote-p['target'])>=0 else 'timeout' if now-p['opened_at']>=MAX_HOLD else None
+    reason=latched or exit_reason(p,q,now)
     if not reason:return None
     if p['qty']>(bqty if sign==1 else aqty): return ('unresolved_depth',None,None)
     price=quote*(1-sign*SLIP); net=sign*(price-p['entry'])*p['qty']-FEE*(price+p['entry'])*p['qty']
@@ -155,7 +159,7 @@ class Ledger:
 def log(event,**kwargs): print(json.dumps(dict(event=event,at=NOW(),**kwargs),allow_nan=False),flush=True)
 
 async def session(s,ledger,pool=None):
-    p=None; opened=False; finalized=False; ws=None; best=worst=None; opened_monotonic=None
+    p=None; opened=False; finalized=False; ws=None; best=worst=None; opened_monotonic=None; latched=None; depth_deadline=None
     started=time.monotonic(); exchange=s['exchange']; symbol=s['symbol']
     route='cold'
     try:
@@ -196,6 +200,7 @@ async def session(s,ledger,pool=None):
         gap=4.5 if exchange=='bybit' else 3.
         while True:
             remain=min(gap-(time.monotonic()-last_monotonic),MAX_HOLD/1000+gap-(time.monotonic()-opened_monotonic))
+            if depth_deadline is not None:remain=min(remain,depth_deadline-time.monotonic())
             if remain<=0:raise TimeoutError('quote gap or exit deadline')
             q=parse_quote(exchange,symbol,json.loads(await asyncio.wait_for(ws.recv(),timeout=remain)))
             now=NOW()
@@ -209,9 +214,15 @@ async def session(s,ledger,pool=None):
             elapsed=int((time.monotonic()-opened_monotonic)*1000)
             mark=p['sign']*((q[1] if p['sign']==1 else q[2])/p['entry']-1)*10000
             best=max(best,mark);worst=min(worst,mark)
-            result=exit_plan(p,q,p['opened_at']+elapsed)
+            latched=latched or exit_reason(p,q,p['opened_at']+elapsed)
+            result=exit_plan(p,q,p['opened_at']+elapsed,latched)
             if result:
                 reason,price,net=result
+                if reason=='unresolved_depth':
+                    if depth_deadline is None:
+                        depth_deadline=time.monotonic()+.75
+                        log('exit_depth_wait',symbol=symbol,trigger=latched)
+                    if time.monotonic()<depth_deadline:continue
                 ledger.close(s,reason,price,net,(best,worst,elapsed));finalized=True
                 log('exit',symbol=symbol,reason=reason,price=price,net=net,summary=ledger.summary());return
     except asyncio.CancelledError:
@@ -224,8 +235,9 @@ async def session(s,ledger,pool=None):
         raise
     except Exception as exc:
         if opened and not finalized:
-            ledger.close(s,'unresolved_stream',metrics=(best,worst,int((time.monotonic()-opened_monotonic)*1000)))
-            log('unresolved',symbol=symbol,error=type(exc).__name__)
+            reason='unresolved_depth' if depth_deadline is not None else 'unresolved_stream'
+            ledger.close(s,reason,metrics=(best,worst,int((time.monotonic()-opened_monotonic)*1000)))
+            log('unresolved',symbol=symbol,reason=reason,error=type(exc).__name__)
         elif not finalized:
             ledger.record(s,'no_fill_'+type(exc).__name__)
             log('no_fill',symbol=symbol,error=type(exc).__name__,route=route,elapsed_ms=int((time.monotonic()-started)*1000))

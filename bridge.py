@@ -23,7 +23,7 @@ def extract(raw, owner=''):
         if not isinstance(symbol,str) or not re.fullmatch(r'[A-Z0-9]{1,32}USDT',symbol): continue
         at,decision,price=a.get('at'),e.get('decisionAt'),a.get('price')
         try:
-            if type(at) is not int or type(decision) is not int or not 0<at<=decision or type(price) not in (int,float) or not math.isfinite(price) or price<=0: continue
+            if type(at) is not int or type(decision) is not int or not 0<at<=decision<=9999999999999 or type(price) not in (int,float) or not math.isfinite(price) or price<=0: continue
         except OverflowError:continue
         result.append(dict(exchange=e['exchange'],symbol=symbol,direction=e['direction'],signal_at=at,decision_at=decision,price=price))
     return result

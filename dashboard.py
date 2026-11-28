@@ -35,13 +35,12 @@ def read_stats():
             FROM trades
         """).fetchone())
         rows = [dict(r) for r in conn.execute("""
-            SELECT signal, position, opened, closed, reason, exit, net
+            SELECT id, signal, position, opened, closed, reason, exit, net
             FROM trades ORDER BY opened DESC LIMIT 50
         """)]
         try:
             metrics={r['id']:dict(r) for r in conn.execute('SELECT * FROM execution_metrics WHERE id IN (SELECT id FROM trades ORDER BY opened DESC LIMIT 50)')}
-            ids=[r[0] for r in conn.execute('SELECT id FROM trades ORDER BY opened DESC LIMIT 50')]
-            for row,key in zip(rows,ids):row['execution']=metrics.get(key,{})
+            for row in rows:row['execution']=metrics.get(row['id'],{})
         except sqlite3.OperationalError:pass
         try:
             runtime=conn.execute("SELECT value FROM diagnostics WHERE key='runtime'").fetchone()

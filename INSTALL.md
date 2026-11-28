@@ -40,3 +40,5 @@ One idle, unsubscribed public socket per exchange is attempted; a single trade m
 
 ## Durable audit update
 The trader takes an exclusive process lock on its own ledger, records trade and outcome atomically, and persists decision-to-entry latency, route, observed best/worst executable-side price movement in basis points (before exit fees/slippage), and holding time. These are paper measurements, not actual fills. SIGTERM/SIGINT stop new entries and mark any remaining open position unresolved rather than inventing an exit. Updating during an open paper trade can therefore halt new entries; check before updating. No automated reconciliation of missing market data. Legacy closed trades without execution metrics show blanks.
+
+A triggered paper exit is latched. If first-level liquidity is insufficient, the model waits at most 750 ms for a fresh executable quote with sufficient size, without cancelling the original stop/target/timeout. Actual subsequent quote and assumed slippage determine PnL. If none arrives, the trade remains unresolved and new entries halt. This is a bounded simulation, not a guarantee of real execution or a full-depth fill model.

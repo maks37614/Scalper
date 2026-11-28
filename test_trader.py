@@ -63,6 +63,15 @@ class Test(unittest.TestCase):
   with tempfile.TemporaryDirectory() as d:
    path=os.path.join(d,'db');l=Ledger(path);l.open(S,plan(S,Q,1000,N));l.db.close();l=Ledger(path)
    self.assertEqual(l.db.execute('SELECT outcome FROM outcomes').fetchone()[0],'unresolved_restart');l.db.close()
+ def test_latched_stop(self):
+  p=plan(S,Q,1000,N)
+  thin=(N+1,p['stop'],p['stop']+.01,.00001,100,11)
+  self.assertEqual(exit_plan(p,thin,N+1)[0],'unresolved_depth')
+  recovered=(N+2,p['entry'],p['entry']+.01,100,100,12)
+  self.assertIsNone(exit_plan(p,recovered,N+2))
+  self.assertEqual(exit_plan(p,recovered,N+2,'stop')[0],'stop')
+ def test_extreme_timestamps(self):
+  self.assertFalse(signal_shape(dict(S,decision_at=10**100)))
 if __name__=='__main__':unittest.main()
 
 
