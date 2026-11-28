@@ -12,6 +12,7 @@ from collections import deque
 from pathlib import Path
 from signal_diagnostics import first_seen
 from fast_impulse import shock_window,live_candidate
+from activity_profile import profile,qualifies
 from websockets.exceptions import WebSocketException
 import websockets
 
@@ -20,8 +21,6 @@ SYMBOL=re.compile(r'[A-Z0-9]{1,32}USDT\Z')
 CAP=2048
 SHARD=80
 MAX_SIGNALS=25
-MIN_PACE=50000
-MIN_ACCEL=3
 URLS={'binance':'wss://fstream.binance.com/market/ws','bybit':'wss://stream.bybit.com/v5/public/linear'}
 
 def catalog_rows(exchange,rows):
@@ -142,14 +141,15 @@ class Tape:
         fifteen=[r for r in rows if r[0]>=end-15]
         prior=[r for r in rows if r[0]<end-15]
         five=self.window(recent)
-        normal=False;accel=None;long=None
-        if len(recent)>=3 and len(fifteen)>=6 and len(prior)>=12 and end*1000-self.started>=59000:
-            long=self.window(fifteen)
-            base=max(5000.,sum(r[5]+r[6] for r in prior)*60/45)
-            accel=five['usd']*12/base
-            normal=(abs(five['movePct'])>=.12 and abs(five['deltaPct'])>=25 and abs(long['deltaPct'])>=15 and five['movePct']*five['deltaPct']>0 and five['deltaPct']*long['deltaPct']>0 and five['usd']*12>=MIN_PACE and accel>=MIN_ACCEL and five['events']>=5)
-        if not normal:return None
+        if len(recent)<3 or len(fifteen)<6 or len(prior)<12 or end*1000-self.started<59000:return None
+        long=self.window(fifteen)
+        # Avoid building a profile for a clearly nonqualifying window.
+        if abs(five['movePct'])<.06 or abs(five['deltaPct'])<25 or five['usd']*12<15000 or five['events']<5:return None
+        thresholds=profile(prior,end)
+        if not qualifies(five,long,thresholds):return None
         result=self.make_signal(five,at,now,exchange,symbol,last[2],'flow_5s')
+        result['activity_profile']=thresholds
+        result['relative_acceleration']=five['usd']*12/thresholds['baseline']
         if long is not None:
             result['flow_windows']={'5':five,'15':long,'60':self.window(rows)}
         # Same non-overlapping completed 5s ranges as the adaptive stop expects.
