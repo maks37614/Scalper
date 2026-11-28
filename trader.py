@@ -19,7 +19,7 @@ from position_audit import PositionAudit
 from fast_impulse import live_candidate,DECISION_TTL
 from risk_budget import INITIAL,RISK,minimum_budget,daily_budget
 from reverse_trade import reverse_plan, reverse_net_exit
-from paper_execution import RuleCache,setting,order_qty,ioc,apply_entry,net_pnl
+from paper_execution import RuleCache,setting,order_qty,ioc,apply_entry,net_pnl,entry_limit
 from impulse_quality import entry_gate
 from market_universe import admitted as universe_admitted
 
@@ -277,7 +277,7 @@ async def session(s,ledger,pool=None):
     p=None; opened=False; finalized=False; ws=None; best=worst=None; opened_monotonic=None; latched=None; depth_deadline=None; exit_state={}; flow=None; flow_task=None; flow_evidence=None
     started=time.monotonic(); trace={}; exchange=s['exchange']; symbol=s['symbol']
     fee=FEES[exchange] if EXECUTION else FEE;rule=RULES.get(exchange,symbol) if EXECUTION else None
-    exit_arrival=None;exit_trigger_at=None;quality_evidence=None
+    exit_arrival=None;exit_trigger_at=None;quality_evidence=None;limit=None
     route='cold';book=DepthBook(exchange,symbol) if DEPTH else None;depth_evidence=None;liquidity=None;impulse=None;opposing=None;support=None;shadow=None;risk_shadow=None;capture=None;position_audit=None;capture_end='observation_end'
     def quote_from(msg):return book.update(msg) if book is not None else parse_quote(exchange,symbol,msg)
     def choose_exit(q,elapsed):
@@ -328,6 +328,11 @@ async def session(s,ledger,pool=None):
                     if requested<=0:
                         ledger.record(s,'execution_order_minimum',evidence(q,NOW(),p));return
                     p['qty']=requested
+                    limit=entry_limit(s,q,p['sign'],SLIP,IOC_TOLERANCE)
+                    preview=ioc(q,book,p['sign']==1,requested,rule,SLIP,IOC_TOLERANCE,limit=limit)
+                    if preview is None or preview['partial']:
+                        ledger.record(s,'quality_entry_limit_depth',evidence(q,NOW(),p));return
+                    old_entry=p['entry'];p.update(entry=preview['price'],entry_fill=preview,stop=p['stop']/old_entry*preview['price'],target=p['target']/old_entry*preview['price'])
                 available_exit=ioc(q,book,p['sign']==-1,p['qty'],rule,SLIP,IOC_TOLERANCE) if EXECUTION else None
                 rejection,quality_evidence=entry_gate(s,q,NOW(),p,fee,SLIP,book,available_exit,EXECUTION)
                 if rejection:
@@ -338,13 +343,20 @@ async def session(s,ledger,pool=None):
                 ledger.record(s,'signal_expired',evidence(q,admission_now,p));return
             if not fresh(q[0],admission_now,1000):
                 ledger.record(s,'quote_stale',evidence(q,admission_now,p));return
+            if QUALITY:
+                latest,status,_=read_signals(NOW())
+                if status!='ok' or not any(x==s for x in latest):
+                    ledger.record(s,'signal_withdrawn',evidence(q,NOW(),p));return
+                admission_now=NOW()
+                if not eligible(s,admission_now) or not fresh(q[0],admission_now,1000):
+                    ledger.record(s,'signal_expired',evidence(q,admission_now,p));return
             if EXECUTION:
                 requested=order_qty(p['qty'],rule,(q[1]+q[2])/2)
                 if requested<=0:
                     ledger.record(s,'execution_order_minimum',evidence(q,admission_now,p));return
                 budget=min(ledger.equity()*RISK,ledger.remaining_risk(admission_now));equity=ledger.equity()
                 sent=time.monotonic();arrival=sent+ENTRY_DELAY/1000;sent_quote=q
-                trace.update(phase='execution_entry',entry_requested_qty=requested,entry_delay_ms=ENTRY_DELAY)
+                trace.update(phase='execution_entry',entry_requested_qty=requested,entry_delay_ms=ENTRY_DELAY,entry_limit=limit)
                 admission_timeout.reschedule(sent+1.5+ENTRY_DELAY/1000)
                 # Do not reuse the submission snapshot, or withdraw an already sent order.
                 while True:
@@ -352,7 +364,7 @@ async def session(s,ledger,pool=None):
                     if not candidate or not fresh(candidate[0],NOW(),1000):continue
                     if candidate[5]<=sent_quote[5] or candidate[0]<sent_quote[0]+ENTRY_DELAY or time.monotonic()<arrival:continue
                     q=candidate;break
-                fill=ioc(q,book,p['sign']==1,requested,rule,SLIP,IOC_TOLERANCE)
+                fill=ioc(q,book,p['sign']==1,requested,rule,SLIP,IOC_TOLERANCE,limit=limit)
                 if fill is None:
                     ledger.record(s,'execution_ioc_no_fill',evidence(q,NOW(),p));return
                 p=apply_entry(p,fill,fee,SLIP,budget,equity)

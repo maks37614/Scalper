@@ -1,5 +1,5 @@
 import unittest
-from paper_execution import rules,order_qty,ioc,apply_entry,net_pnl,RuleCache
+from paper_execution import rules,order_qty,ioc,apply_entry,net_pnl,RuleCache,entry_limit
 from depth_book import DepthBook
 
 RULE=dict(step='0.1',minimum='0.1',maximum='10',notional='5')
@@ -24,6 +24,20 @@ class Tests(unittest.TestCase):
         self.assertTrue(fill['partial'])
         p=dict(entry=100.,sign=-1)
         self.assertAlmostEqual(net_pnl(p,fill,.0006),(-1*(fill['price']-100)-.0006*(fill['price']+100))*1.3)
+    def test_submission_limit_no_chasing(self):
+        for sign in (1,-1):
+            limit=entry_limit({'price':100},Q,sign,.0005,.005)
+            self.assertIsNotNone(ioc(Q,None,sign==1,1.,RULE,.0005,.005,limit=limit))
+            late=(2000,100.19,100.20,10,10,2) if sign==1 else (2000,99.80,99.81,10,10,2)
+            self.assertIsNone(ioc(late,None,sign==1,1.,RULE,.0005,.005,limit=limit))
+            self.assertIsNotNone(ioc(late,None,sign==1,1.,RULE,.0005,.005))
+    def test_submission_limit_partial(self):
+        b=DepthBook('binance','TESTUSDT')
+        q=b.update(dict(e='depthUpdate',s='TESTUSDT',E=1000,u=1,b=[['99.99','10']],a=[['100.01','0.5'],['100.08','10']]))
+        limit=entry_limit({'price':100},q,1,.0005,.005)
+        r=ioc(q,b,True,1.,RULE,.0005,.005,limit=limit)
+        self.assertEqual(r['filled_qty'],.5);self.assertTrue(r['partial'])
+        self.assertLessEqual(r['price'],100.1)
     def test_depth_tolerance(self):
         b=DepthBook('binance','TESTUSDT')
         q=b.update(dict(e='depthUpdate',s='TESTUSDT',E=1000,u=1,b=[['99.99','1.3'],['99','100']],a=[['100.01','2']]))

@@ -99,19 +99,28 @@ class RuleCache:
             await asyncio.sleep(300 if exchange in self.data else 15)
 
 
-def ioc(q,book,buy,requested,rule,slip,tolerance):
+def entry_limit(signal,quote,sign,slip,tolerance):
+    """Raw price protection fixed at submission; reserve residual slip in signal cap."""
+    best=quote[2] if sign==1 else quote[1]
+    signal_limit=signal['price']*(1+sign*.001)/(1+sign*slip)
+    submission_limit=best*(1+sign*tolerance)
+    return min(signal_limit,submission_limit) if sign==1 else max(signal_limit,submission_limit)
+
+
+def ioc(q,book,buy,requested,rule,slip,tolerance,limit=None):
     """One observed arrival snapshot, never recycle its visible liquidity."""
     side=book.side(buy) if book is not None else ((q[2],q[4]),) if buy else ((q[1],q[3]),)
     if not side or requested<=0:return None
     best=side[0][0];sign=1 if buy else -1
-    allowed=tuple((p,size) for p,size in side if sign*(p/best-1)<=tolerance)
+    if limit is not None and (not math.isfinite(limit) or limit<=0):return None
+    allowed=tuple((p,size) for p,size in side if sign*(p/best-1)<=tolerance and (limit is None or sign*(p-limit)<=0))
     if not allowed:return None
     filled=round_qty(min(decimal(requested),sum((decimal(size) for _,size in allowed),Decimal(0))),rule)
     if filled<=0:return None
     fill=walk(allowed,filled,buy,slip)
     if fill is None:return None
     remaining=max(Decimal(0),decimal(requested)-decimal(filled))
-    return dict(fill,requested_qty=requested,filled_qty=filled,remaining_qty=float(remaining),partial=remaining>0)
+    return dict(fill,requested_qty=requested,filled_qty=filled,remaining_qty=float(remaining),partial=remaining>0,submission_limit=limit)
 
 
 def apply_entry(plan,fill,fee,slip,budget,equity):

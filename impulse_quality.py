@@ -5,7 +5,7 @@ from entry_potential import evaluate as potential
 from entry_book_context import evaluate as book_context
 
 VERSION=1
-REASONS=('history','weak_move','weak_delta','weak_pace','micro_missing','micro_stall','opposite_flow','retracing','weakening','inefficient','quote_reversal','book_missing','opposing_wall','exit_depth','below_cost','bad_evidence')
+REASONS=('history','weak_move','weak_delta','weak_pace','micro_missing','micro_stall','opposite_flow','retracing','weakening','inefficient','late_chase','live_flow','quote_reversal','book_missing','opposing_wall','exit_depth','below_cost','bad_evidence')
 
 
 def volatility(rows,end):
@@ -54,6 +54,12 @@ def assess(signal,rows,micro_rows,at,price):
     def reject(reason):
         out['reason']=reason
         return out,v
+    # The signal's completed window can end before the triggering trade.
+    # Reject a material jump or retreat rather than chasing a stale anchor.
+    drift=sign*100*(price/signal['price']-1)
+    out['confirmation_drift_pct']=drift
+    if drift<-.04:return reject('retracing')
+    if drift>.08:return reject('late_chase')
     if progress<floor:return reject('weak_move')
     if sign*raw['deltaPct']<35:return reject('weak_delta')
     if acceleration<3:return reject('weak_pace')
@@ -83,9 +89,23 @@ def assess(signal,rows,micro_rows,at,price):
     ctx=signal.get('impulse_context') or {}
     if ctx.get('label')=='retracing':return reject('retracing')
     if route=='flow_5s' and ctx.get('label') in ('weakening','stall_candidate'):return reject('weakening')
-    out.update(accepted=True,reason='accepted',
+    out.update(accepted=True,reason='accepted',confirmation_price=price,
                rank=round(min(5,progress/floor)*30+sign*raw['deltaPct']*.25+min(10,recent['move']/.02)*3+recent['delta']*.15,4))
     return out,v
+
+
+def still_valid(signal,tape,at,price):
+    """Withdraw only before order submission; never erase an already sent IOC."""
+    sign=1 if signal['direction']=='up' else -1
+    quality=signal.get('quality') or {}
+    anchor=quality.get('confirmation_price',signal['price'])
+    drift=sign*100*(price/anchor-1)
+    if drift<-.04:return 'retracing'
+    if drift>.08:return 'late_chase'
+    if tape.micro is None:return 'live_flow'
+    w=window(tape.micro.rows,at//50,5,sign,True)
+    if w and w['events']>=2 and w['delta']<=-25 and w['move']<=-.02:return 'live_flow'
+    return None
 
 
 def entry_gate(signal,q,now,position,fee,slip,book,ioc_exit=None,require_ioc=False):
@@ -103,6 +123,7 @@ def entry_gate(signal,q,now,position,fee,slip,book,ioc_exit=None,require_ioc=Fal
     drift=sign*10000*(mid/signal['price']-1)
     evidence['drift_bps']=drift
     if drift < -3:return reject('quality_quote_reversal')
+    if drift > 8:return reject('quality_late_chase')
     ctx=book_context(signal,q,now,book,signal.get('impulse_context'))
     evidence['book']=ctx
     if ctx.get('book_status')!='sampled':return reject('quality_book_missing')

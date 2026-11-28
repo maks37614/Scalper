@@ -1,5 +1,5 @@
 import unittest
-from impulse_quality import assess,entry_gate,volatility
+from impulse_quality import assess,entry_gate,volatility,still_valid
 from depth_book import DepthBook
 
 N=1800000000000
@@ -30,6 +30,21 @@ class Tests(unittest.TestCase):
     def test_100ms_aggregate_cadence(self):
         s,r,m=sample();m=m[::2]
         self.assertTrue(assess(s,r,m,N,s['price'])[0]['accepted'])
+    def test_stale_anchor_both_sides(self):
+        for sign in (1,-1):
+            s,r,m=sample(sign)
+            self.assertEqual(assess(s,r,m,N,s['price']*(1+sign*.001))[0]['reason'],'late_chase')
+            self.assertEqual(assess(s,r,m,N,s['price']*(1-sign*.0005))[0]['reason'],'retracing')
+    def test_withdraw_on_live_flow(self):
+        from types import SimpleNamespace
+        s,r,m=sample();s['quality']=assess(s,r,m,N,s['price'])[0]
+        tape=SimpleNamespace(micro=SimpleNamespace(rows=m))
+        self.assertIsNone(still_valid(s,tape,N,s['price']))
+        self.assertEqual(still_valid(s,tape,N,s['price']*.9995),'retracing')
+        self.assertEqual(still_valid(s,tape,N,s['price']*1.001),'late_chase')
+        # Opposing recent 250ms trades, still near the original anchor.
+        tape.micro.rows=[[B-5+i,100.12-i*.01,100.11-i*.01,0,1000,2,(B-5+i)*50+40] for i in range(5)]
+        self.assertEqual(still_valid(s,tape,N,s['price']),'live_flow')
     def test_weak(self):
         s,r,m=sample(weak=True)
         self.assertEqual(assess(s,r,m,N,s['price'])[0]['reason'],'weak_move')

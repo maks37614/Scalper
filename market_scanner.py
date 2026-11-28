@@ -15,7 +15,7 @@ from fast_impulse import shock_window,live_candidate
 from activity_profile import profile,qualifies
 from micro_impulse import MicroTape
 from impulse_context import context
-from impulse_quality import assess as assess_quality, REASONS as QUALITY_REASONS
+from impulse_quality import assess as assess_quality, still_valid, REASONS as QUALITY_REASONS
 from market_universe import Universe,volume_trade,MIN_24H,TICKER_TTL
 from websockets.exceptions import WebSocketException
 import websockets
@@ -84,7 +84,7 @@ def trade_rows(exchange,msg,allowed):
             if s not in allowed:continue
             at=r['T'];price=float(r['p'])
             if exchange=='binance':
-                if type(r.get('m')) is not bool:continue
+                if r.get('st',1)!=1 or type(r.get('m')) is not bool:continue
                 size=float(r.get('nq',r['q']));sign=-1 if r['m'] else 1;event=r['a']
                 if type(event) is not int:continue
             else:
@@ -142,7 +142,7 @@ class Tape:
                     self.quality_rejection=quality['reason']
                     # Retry only after a short bounded pause instead of blocking a fresh impulse for 15s.
                     self.last_signal=now-14500;return None
-                candidate.update(quality=quality,volatility=vol,scanner_rank=quality['rank'])
+                candidate.update(quality=quality,volatility=vol,scanner_rank=quality['rank'],window_reference_price=candidate['price'],price=price)
         return candidate
 
     def make_signal(self,w,at,now,exchange,symbol,price,route):
@@ -268,8 +268,10 @@ class Scanner:
                                 self.quality_rejected[tape.quality_rejection]+=1
                                 self.candidates.pop(key,None);self.changed.set()
                             prior=self.candidates.get(key)
-                            if QUALITY and prior and at>=prior['signal_at'] and (1 if prior['direction']=='up' else -1)*(price/prior['price']-1)<-.0004:
-                                self.candidates.pop(key,None);self.quality_rejected['retracing']+=1;self.changed.set()
+                            if QUALITY and prior and at>=prior['signal_at'] and at==tape.last_at and event==tape.last_id:
+                                withdrawn=still_valid(prior,tape,at,price)
+                                if withdrawn:
+                                    self.candidates.pop(key,None);self.quality_rejected[withdrawn]+=1;self.changed.set()
                             if candidate:
                                 if universe_evidence is not None:candidate['universe']=universe_evidence
                                 self.detected+=1
