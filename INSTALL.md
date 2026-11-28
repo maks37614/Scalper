@@ -2,8 +2,8 @@
 
 Paper trading only; do not enter exchange API keys. Requires existing Docker Compose, systemd, Python 3 and Hunter data volume h00k_app_data. Run as root. Existing h00k.top code and containers are not changed.
 
-    git clone https://github.com/maks37614/Scalper.git /opt/h00k-impulse-trader
-    cd /opt/h00k-impulse-trader
+    git clone https://github.com/maks37614/Scalper.git /home/ubuntu/trader
+    cd /home/ubuntu/trader
     bash install.sh
 
 If Hunter has more than one enabled account, privately identify your own account on the host and set HUNTER_USER_ID in bridge.env (copy bridge.env.example, chmod 600, edit with nano). Do not share IDs or raw Hunter JSON. Restart only the bridge:
@@ -12,7 +12,7 @@ If Hunter has more than one enabled account, privately identify your own account
 
 Enable Hunter for the desired futures exchange(s), direction both for LONG/SHORT, and observed trade activity; existing Telegram confirmation and notification quota still govern persisted events. No API key needed. The bridge exports only public fields and does not write to the source volume.
 
-    cd /opt/h00k-impulse-trader
+    cd /home/ubuntu/trader
     systemctl status h00k-impulse-bridge --no-pager
     docker compose -p h00k-impulse-trader ps
     docker compose -p h00k-impulse-trader logs -f trader

@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 ROOT=$(pwd -P)
 [[ $EUID == 0 ]] || { echo 'Run as root'; exit 1; }
-[[ "$ROOT" == /opt/h00k-impulse-trader ]] || { echo 'Clone into /opt/h00k-impulse-trader first'; exit 1; }
+[[ "$ROOT" == /home/ubuntu/trader ]] || { echo 'Clone into /home/ubuntu/trader first'; exit 1; }
 SOURCE=$(docker volume inspect h00k_app_data --format '{{.Mountpoint}}')/impulse_hunter.json
 [[ -f "$SOURCE" ]] || { echo 'Hunter store not found; check production volume'; exit 1; }
 mkdir -p signals; chmod 755 signals
@@ -22,7 +22,7 @@ RestartSec=2
 UMask=0077
 NoNewPrivileges=true
 ProtectSystem=strict
-ProtectHome=true
+ProtectHome=read-only
 ReadWritePaths=$ROOT/signals
 [Install]
 WantedBy=multi-user.target
