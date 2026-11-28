@@ -26,6 +26,11 @@ class Tests(unittest.TestCase):
         self.assertLess(a['mid_move_bps'],0)
     def test_age_band(self):
         self.assertEqual(assess(S,Q,N+600)['age_band'],'750+')
+    def test_reverse(self):
+        a=assess(S,Q,N,reverse=True)
+        self.assertEqual(a['trade_direction'],'down');self.assertTrue(a['reverse'])
+        self.assertAlmostEqual(a['mid_move_bps'],-3.)
+        self.assertIsNone(a['continuation'])
     def test_bad_inputs(self):
         self.assertIsNone(assess(S,(N,101,100,10,10,1),N))
         self.assertIsNone(assess(dict(S,price=0),Q,N))

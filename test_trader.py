@@ -12,6 +12,16 @@ class Test(unittest.TestCase):
   p=plan(dict(S,direction='down'),Q,1000,N);self.assertIsNotNone(p);r=exit_plan(p,(N+1,p['target']-.01,p['target'],100,100,11),N+1);self.assertEqual(r[0],'target');self.assertGreater(r[2],0)
  def test_reject(self):
   self.assertFalse(eligible(S,N+1001));self.assertIsNone(plan(S,(N,99,101,100,100,10),1000,N));self.assertIsNone(plan(S,(N,99.99,100.01,100,.00001,10),1000,N));self.assertIsNone(plan(S,(N,100.5,100.51,100,100,10),1000,N))
+ def test_reverse_admission(self):
+  from strategy import next_exit
+  for direction in ('up','down'):
+   s=dict(S,direction=direction);original=plan(s,Q,1000,N)
+   p,reason=plan_checked(s,Q,1000,N,reverse=True)
+   self.assertIsNone(reason);self.assertEqual((p['sign'],p['stop'],p['target']),(-original['sign'],original['target'],original['stop']))
+   self.assertEqual(next_exit(p,p['target'],10,{}),'target')
+   self.assertEqual(next_exit(p,p['stop'],10,{}),'stop')
+   self.assertEqual(next_exit(p,p['entry'],15000,{}),'timeout')
+   self.assertLessEqual(p['planned_risk'],2.5)
  def test_bridge(self):
   e=dict(exchange='binance',marketType='futures',symbol='TESTUSDT',direction='up',turnoverSource='observed_trades',decisionAt=N,activity=dict(stage='impulse',at=N-100,price=100),secret='not exported')
   u=dict(config=dict(enabled=True),history=[e,dict(e,activity=dict(stage='watch'))]);self.assertEqual(len(extract({'x':u})),1);self.assertNotIn('secret',extract({'x':u})[0]);self.assertEqual(extract({'x':u,'y':u}),[]);self.assertEqual(len(extract({'x':u,'y':u},'x')),1)

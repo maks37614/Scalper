@@ -27,6 +27,7 @@ services:
     security_opt: [no-new-privileges:true]
     environment:
       SCALPER_STRATEGY: ${SCALPER_STRATEGY:-fixed}
+      SCALPER_REVERSE: ${SCALPER_REVERSE:-0}
       SCALPER_FLOW_EXIT: ${SCALPER_FLOW_EXIT:-0}
       SCALPER_DEPTH: ${SCALPER_DEPTH:-0}
       SCALPER_SHADOW: ${SCALPER_SHADOW:-1}
