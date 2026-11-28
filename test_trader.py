@@ -82,6 +82,13 @@ class Test(unittest.TestCase):
   v=dict(baselineWindows=9,medianRangePct=.05,p90RangePct=.10,recentRangePct=.40)
   e=dict(exchange='binance',marketType='futures',symbol='TESTUSDT',direction='up',turnoverSource='observed_trades',decisionAt=N,activity=dict(stage='impulse',at=N-100,price=100,shortVolatility=v))
   u=dict(config=dict(enabled=True),history=[e]);self.assertEqual(extract({'x':u})[0]['volatility'],v)
+ def test_depth_plan_and_exit(self):
+  from depth_book import DepthBook
+  book=DepthBook('binance','TESTUSDT')
+  q=book.update(dict(e='depthUpdate',s='TESTUSDT',E=N,u=10,b=[['99.99','1'],['99.98','100']],a=[['100.01','1'],['100.02','100']]))
+  p=plan(S,q,1000,N,book=book);self.assertIsNotNone(p);self.assertEqual(p['entry_fill']['levels'],2)
+  self.assertEqual(exit_plan(p,q,N+1,'stop',book)[0],'stop')
+  self.assertLess(exit_plan(p,q,N+1,'stop',book)[2],0)
 if __name__=='__main__':unittest.main()
 
 

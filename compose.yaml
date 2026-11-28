@@ -9,6 +9,7 @@ services:
     environment:
       SCALPER_STRATEGY: ${SCALPER_STRATEGY:-fixed}
       SCALPER_FLOW_EXIT: ${SCALPER_FLOW_EXIT:-0}
+      SCALPER_DEPTH: ${SCALPER_DEPTH:-0}
     mem_limit: 128m
     cpus: 0.35
     volumes:

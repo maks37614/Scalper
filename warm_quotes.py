@@ -8,10 +8,10 @@ from websockets.protocol import State
 URLS = {'binance':'wss://fstream.binance.com/public/ws',
         'bybit':'wss://stream.bybit.com/v5/public/linear'}
 
-def subscription(exchange, symbol):
+def subscription(exchange, symbol, depth=False):
     if exchange == 'binance':
-        return {'method':'SUBSCRIBE','params':[symbol.lower()+'@bookTicker'],'id':1}
-    return {'op':'subscribe','args':['orderbook.1.'+symbol]}
+        return {'method':'SUBSCRIBE','params':[symbol.lower()+('@depth20@100ms' if depth else '@bookTicker')],'id':1}
+    return {'op':'subscribe','args':[('orderbook.50.' if depth else 'orderbook.1.')+symbol]}
 
 async def connect(url, timeout=3):
     return await websockets.connect(url,open_timeout=timeout,close_timeout=.2,

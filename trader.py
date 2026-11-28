@@ -4,6 +4,7 @@ from pathlib import Path
 from warm_quotes import WarmPool, connect, subscription
 from strategy import MODES, stop_distance, next_exit
 from trade_flow import Flow, collect, should_exit
+from depth_book import DepthBook
 
 NOW=lambda:int(time.time()*1000)
 SIGNALS=Path(os.getenv('SIGNALS_FILE','/signals/signals.json'))
@@ -11,6 +12,7 @@ DB=os.getenv('TRADER_DB','/data/trader.sqlite3')
 FEE=.0006; SLIP=.0005; STOP=.003; TARGET=.009; RISK=.0025; INITIAL=1000.; MAX_HOLD=15000
 STRATEGY=os.getenv('SCALPER_STRATEGY','fixed')
 FLOW_EXIT=os.getenv('SCALPER_FLOW_EXIT','0')=='1'
+DEPTH=os.getenv('SCALPER_DEPTH','0')=='1'
 
 def pos(x):
     try: return type(x) in (int,float) and math.isfinite(x) and x>0
@@ -48,10 +50,10 @@ def parse_quote(exchange,symbol,m):
         return q
     except (KeyError,ValueError,TypeError,IndexError,OverflowError,AttributeError): return None
 
-def plan(s,q,equity,now,risk_budget=None,mode='fixed'):
-    return plan_checked(s,q,equity,now,risk_budget,mode)[0]
+def plan(s,q,equity,now,risk_budget=None,mode='fixed',book=None):
+    return plan_checked(s,q,equity,now,risk_budget,mode,book)[0]
 
-def plan_checked(s,q,equity,now,risk_budget=None,mode='fixed'):
+def plan_checked(s,q,equity,now,risk_budget=None,mode='fixed',book=None):
     if not eligible(s,now): return None,'signal_expired'
     if not fresh(q[0],now,1000) or q[0]<s['signal_at']-250: return None,'quote_stale'
     _,bid,ask,bqty,aqty,_=q
@@ -63,23 +65,39 @@ def plan_checked(s,q,equity,now,risk_budget=None,mode='fixed'):
     if abs(entry/s['price']-1)>.001: return None,'price_deviation'
     distance,source=stop_distance(mode,s.get('volatility'),spread)
     if distance is None:return None,source
-    stop=entry*(1-sign*distance); target=entry*(1+sign*TARGET); stopfill=stop*(1-sign*SLIP)
+    # Size against the maximum allowed entry price so walking the book cannot enlarge modeled risk.
+    bound=s['price']*1.001 if book is not None else entry
+    bound_stop=bound*(1-sign*distance)*(1-sign*SLIP)
     budget=equity*RISK if risk_budget is None else min(equity*RISK,risk_budget)
-    qty=min(equity/entry,budget/(abs(entry-stopfill)+FEE*(entry+stopfill)))
+    qty=min(equity/bound,budget/(abs(bound-bound_stop)+FEE*(bound+bound_stop)))
     if not pos(qty): return None,'risk_budget'
-    if qty>(aqty if sign==1 else bqty): return None,'entry_depth'
-    return dict(entry=entry,stop=stop,target=target,qty=qty,sign=sign,opened_at=now,strategy=mode,stop_distance=distance,stop_source=source),None
+    fill=None
+    if book is not None:
+        fill=book.fill(sign==1,qty,SLIP)
+        if fill is None:return None,'entry_depth'
+        entry=fill['price']
+        if abs(entry/s['price']-1)>.001:return None,'price_deviation_depth'
+        if fill['impact_bps']>5:return None,'depth_impact'
+    elif qty>(aqty if sign==1 else bqty):return None,'entry_depth'
+    stop=entry*(1-sign*distance);target=entry*(1+sign*TARGET)
+    return dict(entry=entry,stop=stop,target=target,qty=qty,sign=sign,opened_at=now,strategy=mode,stop_distance=distance,stop_source=source,fill_model='depth' if book else 'bbo',entry_fill=fill),None
 
 def exit_reason(p,q,now):
     sign=p['sign'];quote=q[1] if sign==1 else q[2]
     return 'stop' if sign*(quote-p['stop'])<=0 else 'target' if sign*(quote-p['target'])>=0 else 'timeout' if now-p['opened_at']>=MAX_HOLD else None
 
-def exit_plan(p,q,now,latched=None):
+def exit_plan(p,q,now,latched=None,book=None):
     _,bid,ask,bqty,aqty,_=q; sign=p['sign']; quote=bid if sign==1 else ask
     reason=latched or exit_reason(p,q,now)
     if not reason:return None
-    if p['qty']>(bqty if sign==1 else aqty): return ('unresolved_depth',None,None)
-    price=quote*(1-sign*SLIP); net=sign*(price-p['entry'])*p['qty']-FEE*(price+p['entry'])*p['qty']
+    if book is not None:
+        fill=book.fill(sign==-1,p['qty'],SLIP)
+        if fill is None:return ('unresolved_depth',None,None)
+        price=fill['price']
+    else:
+        if p['qty']>(bqty if sign==1 else aqty):return ('unresolved_depth',None,None)
+        price=quote*(1-sign*SLIP)
+    net=sign*(price-p['entry'])*p['qty']-FEE*(price+p['entry'])*p['qty']
     return reason,price,net
 
 class Ledger:
@@ -97,6 +115,7 @@ class Ledger:
                 self.db.execute(f'CREATE INDEX IF NOT EXISTS {table}_at_idx ON {table}(at)')
             self.db.execute('CREATE TABLE IF NOT EXISTS execution_metrics(id TEXT PRIMARY KEY, route TEXT NOT NULL, decision_age_ms INTEGER NOT NULL, quote_age_ms INTEGER NOT NULL, best_bps REAL, worst_bps REAL, hold_ms INTEGER)')
             self.db.execute('CREATE TABLE IF NOT EXISTS flow_metrics(id TEXT PRIMARY KEY, evidence TEXT NOT NULL)')
+            self.db.execute('CREATE TABLE IF NOT EXISTS depth_metrics(id TEXT PRIMARY KEY, evidence TEXT NOT NULL)')
             now=NOW()
             # Repair legacy interrupted transactions and keep the outcome consistent with the trade.
             for key,raw,reason,closed in self.db.execute("SELECT id,signal,reason,closed FROM trades WHERE closed IS NULL OR id NOT IN (SELECT id FROM outcomes) OR reason != (SELECT outcome FROM outcomes WHERE outcomes.id=trades.id)").fetchall():
@@ -148,7 +167,7 @@ class Ledger:
             self.db.execute('INSERT INTO trades(id,signal,opened,position) VALUES(?,?,?,?)',(ident(s),json.dumps(s,allow_nan=False),p['opened_at'],json.dumps(p,allow_nan=False)))
             self._record(s,'entry',p['opened_at'])
             self.db.execute('INSERT INTO execution_metrics(id,route,decision_age_ms,quote_age_ms) VALUES(?,?,?,?)',(ident(s),route,p['opened_at']-s['decision_at'],p['opened_at']-quote_at if quote_at is not None else -1))
-    def close(self,s,reason,price=None,net=None,metrics=None,flow=None):
+    def close(self,s,reason,price=None,net=None,metrics=None,flow=None,depth=None):
         if reason.startswith('unresolved'):
             if price is not None or net is not None: raise ValueError('unresolved fill cannot have pnl')
         elif reason not in ('stop','target','timeout','trailing_stop','price_fade','flow_reversal') or not pos(price) or type(net) not in (float,int) or not math.isfinite(net):
@@ -160,6 +179,7 @@ class Ledger:
                 self._record(s,reason,now)
                 if metrics is not None:self.db.execute('UPDATE execution_metrics SET best_bps=?,worst_bps=?,hold_ms=? WHERE id=?',(*metrics,ident(s)))
                 if flow is not None:self.db.execute('INSERT OR REPLACE INTO flow_metrics VALUES (?,?)',(ident(s),json.dumps(flow,allow_nan=False)))
+                if depth is not None:self.db.execute('INSERT OR REPLACE INTO depth_metrics VALUES (?,?)',(ident(s),json.dumps(depth,allow_nan=False)))
         return bool(changed)
     def summary(self):
         n,w,l,unresolved,net,gain,loss=self.db.execute("SELECT count(*),coalesce(sum(net>0),0),coalesce(sum(net<0),0),coalesce(sum(reason LIKE 'unresolved%'),0),coalesce(sum(net),0),coalesce(sum(CASE WHEN net>0 THEN net END),0),coalesce(-sum(CASE WHEN net<0 THEN net END),0) FROM trades").fetchone()
@@ -170,7 +190,8 @@ def log(event,**kwargs): print(json.dumps(dict(event=event,at=NOW(),**kwargs),al
 async def session(s,ledger,pool=None):
     p=None; opened=False; finalized=False; ws=None; best=worst=None; opened_monotonic=None; latched=None; depth_deadline=None; exit_state={}; flow=None; flow_task=None; flow_evidence=None
     started=time.monotonic(); exchange=s['exchange']; symbol=s['symbol']
-    route='cold'
+    route='cold';book=DepthBook(exchange,symbol) if DEPTH else None;depth_evidence=None
+    def quote_from(msg):return book.update(msg) if book is not None else parse_quote(exchange,symbol,msg)
     try:
         remaining=(s['decision_at']+1000-NOW())/1000
         if remaining<=0:
@@ -179,16 +200,17 @@ async def session(s,ledger,pool=None):
             ws=pool.take(exchange) if pool else None
             if ws is not None:
                 route='warm'
-                await ws.send(json.dumps(subscription(exchange,symbol)))
+                await ws.send(json.dumps(subscription(exchange,symbol,DEPTH)))
             else:
-                url=f'wss://fstream.binance.com/public/ws/{symbol.lower()}@bookTicker' if exchange=='binance' else 'wss://stream.bybit.com/v5/public/linear'
+                stream=symbol.lower()+('@depth20@100ms' if DEPTH else '@bookTicker')
+                url=f'wss://fstream.binance.com/public/ws/{stream}' if exchange=='binance' else 'wss://stream.bybit.com/v5/public/linear'
                 ws=await connect(url,1)
-                if exchange=='bybit':await ws.send(json.dumps(subscription(exchange,symbol)))
+                if exchange=='bybit':await ws.send(json.dumps(subscription(exchange,symbol,DEPTH)))
             while True:
                 msg=json.loads(await ws.recv())
                 if isinstance(msg,dict) and (msg.get('success') is False or 'code' in msg and 'msg' in msg):
                     raise RuntimeError('subscription rejected')
-                q=parse_quote(exchange,symbol,msg)
+                q=quote_from(msg)
                 now=NOW()
                 if q and fresh(q[0],now,1000) and q[0]>=s['signal_at']-250:break
             current,status,_=read_signals(NOW())
@@ -197,7 +219,7 @@ async def session(s,ledger,pool=None):
                 ledger.record(s,'signal_withdrawn');return
             if not ledger.can_trade(now):
                 ledger.record(s,'risk_or_position_block');return
-            p,rejection=plan_checked(s,q,ledger.equity(),now,ledger.remaining_risk(now),STRATEGY)
+            p,rejection=plan_checked(s,q,ledger.equity(),now,ledger.remaining_risk(now),STRATEGY,book)
             if not p:
                 ledger.record(s,rejection);log('rejected_quote',symbol=symbol,reason=rejection,route=route);return
             if not eligible(s,NOW()):
@@ -205,6 +227,7 @@ async def session(s,ledger,pool=None):
             ledger.open(s,p,route,q[0]);opened=True;opened_monotonic=time.monotonic()
             best=worst=p['sign']*((q[1] if p['sign']==1 else q[2])/p['entry']-1)*10000
             exit_state['peak']=q[1] if p['sign']==1 else q[2]
+            if book is not None:depth_evidence={'entry':book.evidence(p['sign']),'entry_fill':p['entry_fill']}
             if STRATEGY=='adaptive':
                 flow=Flow(p['opened_at']);flow_task=asyncio.create_task(collect(exchange,symbol,flow))
         log('entry',signal=s,position=p,decision_latency_ms=p['opened_at']-s['decision_at'],route=route,quote_age_ms=p['opened_at']-q[0])
@@ -214,7 +237,7 @@ async def session(s,ledger,pool=None):
             remain=min(gap-(time.monotonic()-last_monotonic),MAX_HOLD/1000+gap-(time.monotonic()-opened_monotonic))
             if depth_deadline is not None:remain=min(remain,depth_deadline-time.monotonic())
             if remain<=0:raise TimeoutError('quote gap or exit deadline')
-            q=parse_quote(exchange,symbol,json.loads(await asyncio.wait_for(ws.recv(),timeout=remain)))
+            q=quote_from(json.loads(await asyncio.wait_for(ws.recv(),timeout=remain)))
             now=NOW()
             if not q or not fresh(q[0],now,1000):continue
             if q[5]<last[5] or q[0]<last[0]:raise RuntimeError('book reset')
@@ -231,7 +254,7 @@ async def session(s,ledger,pool=None):
             if flow is not None:
                 flow_evidence=flow.snapshot(time.monotonic(),p['sign'])
                 if not latched and FLOW_EXIT and should_exit(flow_evidence,p,quote,exit_state['peak'],elapsed):latched='flow_reversal'
-            result=exit_plan(p,q,p['opened_at']+elapsed,latched)
+            result=exit_plan(p,q,p['opened_at']+elapsed,latched,book)
             if result:
                 reason,price,net=result
                 if reason=='unresolved_depth':
@@ -239,11 +262,14 @@ async def session(s,ledger,pool=None):
                         depth_deadline=time.monotonic()+.75
                         log('exit_depth_wait',symbol=symbol,trigger=latched)
                     if time.monotonic()<depth_deadline:continue
-                ledger.close(s,reason,price,net,(best,worst,elapsed),flow_evidence);finalized=True
+                if book is not None:
+                    depth_evidence['exit']=book.evidence(p['sign'])
+                    depth_evidence['exit_fill']=book.fill(p['sign']==-1,p['qty'],SLIP) if price is not None else None
+                ledger.close(s,reason,price,net,(best,worst,elapsed),flow_evidence,depth_evidence);finalized=True
                 log('exit',symbol=symbol,reason=reason,price=price,net=net,summary=ledger.summary());return
     except asyncio.CancelledError:
         if opened and not finalized:
-            ledger.close(s,'unresolved_shutdown',metrics=(best,worst,int((time.monotonic()-opened_monotonic)*1000)),flow=flow.snapshot(time.monotonic(),p['sign']) if flow else None)
+            ledger.close(s,'unresolved_shutdown',metrics=(best,worst,int((time.monotonic()-opened_monotonic)*1000)),flow=flow.snapshot(time.monotonic(),p['sign']) if flow else None,depth=depth_evidence)
         elif not opened and not finalized:ledger.record(s,'cancelled_before_entry')
         raise
     except sqlite3.Error:
@@ -252,7 +278,7 @@ async def session(s,ledger,pool=None):
     except Exception as exc:
         if opened and not finalized:
             reason='unresolved_depth' if depth_deadline is not None else 'unresolved_stream'
-            ledger.close(s,reason,metrics=(best,worst,int((time.monotonic()-opened_monotonic)*1000)),flow=flow.snapshot(time.monotonic(),p['sign']) if flow else None)
+            ledger.close(s,reason,metrics=(best,worst,int((time.monotonic()-opened_monotonic)*1000)),flow=flow.snapshot(time.monotonic(),p['sign']) if flow else None,depth=depth_evidence)
             log('unresolved',symbol=symbol,reason=reason,error=type(exc).__name__)
         elif not finalized:
             ledger.record(s,'no_fill_'+type(exc).__name__)
@@ -287,7 +313,7 @@ async def main():
     stop=asyncio.Event()
     loop=asyncio.get_running_loop()
     for sig in (signal.SIGTERM,signal.SIGINT):loop.add_signal_handler(sig,stop.set)
-    log('startup',strategy=STRATEGY,flow_exit=FLOW_EXIT and STRATEGY=='adaptive',summary=ledger.summary());last_attempt=0.;last_status=0.;last_diag=0.;last_bridge=None
+    log('startup',strategy=STRATEGY,depth=DEPTH,flow_exit=FLOW_EXIT and STRATEGY=='adaptive',summary=ledger.summary());last_attempt=0.;last_status=0.;last_diag=0.;last_bridge=None
     seen=set(); pending={}; initialized=False
     try:
         while not stop.is_set():
@@ -315,7 +341,7 @@ async def main():
                     ledger.missed_if_available(s,'expired_without_attempt' if bridge_status=='ok' else 'bridge_unavailable')
                     pending.pop(key,None)
             if time.monotonic()-last_diag>=2 or bridge_status!=last_bridge:
-                ledger.diagnostics(at=now,strategy=STRATEGY,flow_exit=FLOW_EXIT and STRATEGY=='adaptive',bridge_status=bridge_status,bridge_at=bridge_at,history_count=len(signals),fresh_count=len(valid),newest=newest,can_trade=not block and bridge_status=='ok',block_reason=block,quote_ready=pool.ready())
+                ledger.diagnostics(at=now,strategy=STRATEGY,depth=DEPTH,flow_exit=FLOW_EXIT and STRATEGY=='adaptive',bridge_status=bridge_status,bridge_at=bridge_at,history_count=len(signals),fresh_count=len(valid),newest=newest,can_trade=not block and bridge_status=='ok',block_reason=block,quote_ready=pool.ready())
                 last_diag=time.monotonic()
                 if bridge_status!=last_bridge:log('bridge',status=bridge_status);last_bridge=bridge_status
             if time.monotonic()-last_status>=60:
