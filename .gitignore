@@ -1,0 +1,7 @@
+bridge.env
+.env
+signals/
+__pycache__/
+*.pyc
+*.sqlite3*
+*.db

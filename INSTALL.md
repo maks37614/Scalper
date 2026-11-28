@@ -1,0 +1,26 @@
+# Installation on the existing h00k VPS
+
+Paper trading only; do not enter exchange API keys. Requires existing Docker Compose, systemd, Python 3 and Hunter data volume h00k_app_data. Run as root. Existing h00k.top code and containers are not changed.
+
+    git clone https://github.com/maks37614/Scalper.git /opt/h00k-impulse-trader
+    cd /opt/h00k-impulse-trader
+    bash install.sh
+
+If Hunter has more than one enabled account, privately identify your own account on the host and set HUNTER_USER_ID in bridge.env (copy bridge.env.example, chmod 600, edit with nano). Do not share IDs or raw Hunter JSON. Restart only the bridge:
+    
+    systemctl restart h00k-impulse-bridge
+
+Enable Hunter for the desired futures exchange(s), direction both for LONG/SHORT, and observed trade activity; existing Telegram confirmation and notification quota still govern persisted events. No API key needed. The bridge exports only public fields and does not write to the source volume.
+
+    cd /opt/h00k-impulse-trader
+    systemctl status h00k-impulse-bridge --no-pager
+    docker compose -p h00k-impulse-trader ps
+    docker compose -p h00k-impulse-trader logs -f trader
+    docker compose -p h00k-impulse-trader exec -T trader python /app/report.py
+
+Stop: docker compose -p h00k-impulse-trader stop trader; systemctl stop h00k-impulse-bridge.
+Restart: systemctl start h00k-impulse-bridge; docker compose -p h00k-impulse-trader up -d.
+Never use down -v unless deliberately deleting paper trading history. A restart during an open simulated trade marks it unresolved and prevents further entries. Review before restarting.
+
+## Defaults and limitations
+The bot uses a separate SQLite ledger, 1000 USDT initial virtual balance, fixed 0.30% stop and 0.90% target, 15s nominal holding limit, 0.25% modeled risk including ordinary fees/slippage, 1% UTC daily loss limit, one position, 30s entry cooldown, max 1x notional. Fee 0.06% each side, slippage 0.05% each side, max spread 0.08%, entry deviation <=0.1%. Decision age <=1s, original activity <=2.5s. Parameters currently fixed in trader.py, not a web panel. Quotes can gap and losses exceed modeled risk; unresolved exits halt subsequent entries. No real orders, funding, exchange filters, full depth, trailing/adaptive exits or actual execution latency measurement. Opening a new public quote socket after a signal can lead to many missed entries. Hunter history depends on notification limits. Live-market integration and deployment not yet validated. This project uses small extra host resources. Offline tests: python -m pip install websockets==16.0; python -m unittest -v test_trader.py.
