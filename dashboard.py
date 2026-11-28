@@ -51,6 +51,9 @@ def read_stats():
             depths={r['id']:json.loads(r['evidence']) for r in conn.execute('SELECT * FROM depth_metrics WHERE id IN (SELECT id FROM trades ORDER BY opened DESC LIMIT 50)')}
             for row in rows:row['depth']=depths.get(row['id'],{})
         except sqlite3.OperationalError:pass
+        stats['replay']=None
+        try:stats['replay']=dict(conn.execute('SELECT count(*) AS n,coalesce(sum(frames),0) AS frames,coalesce(sum(truncated),0) AS truncated,coalesce(sum(length(payload)),0) AS bytes FROM replay_records WHERE at>=?',(int(time.time()*1000)-7*86400000,)).fetchone())
+        except sqlite3.OperationalError:pass
         stats['shadow']=[];stats['shadow_coverage']=[]
         try:
             stats['shadow_coverage']=[dict(r) for r in conn.execute('SELECT variant,count(*) AS n,sum(net IS NOT NULL) AS resolved,sum(reason IS NULL) AS pending FROM shadow_results WHERE at>=? GROUP BY variant',(int(time.time()*1000)-7*86400000,))]
@@ -112,6 +115,8 @@ def render():
         metrics.append(('Модель виконання','Depth' if runtime.get('depth') else 'BBO'))
         ready=runtime.get('quote_ready',{}) if 0<=now-heartbeat<=6000 else {}
         metrics.extend([('Binance WS','Готовий' if ready.get('binance') else 'Немає резерву'),('Bybit WS','Готовий' if ready.get('bybit') else 'Немає резерву'),('Нові сигнали (7 днів)',sum(x['n'] for x in s['observations'])),('Блокування',runtime.get('block_reason') or '—')])
+        if s['replay'] is not None:
+            r=s['replay'];metrics.extend([('Записи Replay',r['n']),('Котирування Replay',r['frames']),('Обрізані записи',r['truncated']),('Дані Replay MiB',number(r['bytes']/1048576))])
         notice = 'Нові входи заблоковано: є невизначений вихід.' if s['unresolved'] else 'Тільки завершені угоди з відомим результатом враховано в PnL. Стан процесу перевіряється через Docker.'
         cards = ''.join(f'<div class="metric"><small>{esc(k)}</small><strong>{esc(v)}</strong></div>' for k,v in metrics)
         rows = []
