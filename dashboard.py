@@ -429,6 +429,9 @@ def render_trade(trade_id):
             if dynamics:
                 opposing=dynamics.get('opposing') or {};support=dynamics.get('support') or {}
                 details.extend([('Динаміка стакана',dynamics.get('label','—')),('Інтервал знімків мс',number(dynamics.get('interval_ms'))),('Додано опору USDT',money(opposing.get('added_usd'))),('Зменшено опору USDT',money(opposing.get('removed_usd'))),('Зменшено підтримки USDT',money(support.get('removed_usd'))),('Зміна ціни bps',number(dynamics.get('mid_move_bps')))])
+            matched=((entry_evidence.get('quality') or {}).get('entry') or {}).get('trade_match') or {}
+            if matched:
+                details.extend([('Зіставлення стрічки',matched.get('label','—')),('Покриття стрічки',matched.get('coverage','—')),('Угоди за зіставленими цінами USDT',money(matched.get('trade_usd'))),('Зменшення, сумісне з угодами USDT',money(matched.get('trade_consistent_reduction_usd'))),('Непояснене зменшення USDT',money(matched.get('unexplained_reduction_usd'))),('Ознака поповнення USDT',money(matched.get('refill_proxy_usd')))])
         if p.get('reverse_net_levels'):
             trigger=depth_data.get('net_trigger') or {}
             details.extend([('Ціль чистого PnL %','+0,30'),('Стоп чистого PnL %','−0,30'),('SL / TP','Орієнтовні котирування; рішення за чистим PnL'),('PnL на момент сигналу виходу %',number(trigger.get('net_pct'),4)),('Джерело оцінки виходу',trigger.get('source','—'))])

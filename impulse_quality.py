@@ -3,6 +3,7 @@ import math
 from statistics import median
 from entry_potential import evaluate as potential
 from entry_book_context import evaluate as book_context, corridor, depth_dynamics, capture_depth
+from entry_trade_match import match as match_trades
 
 VERSION=1
 REASONS=('history','weak_move','weak_delta','weak_pace','micro_missing','micro_stall','opposite_flow','retracing','weakening','inefficient','late_chase','live_flow','extended_impulse','quote_reversal','book_missing','opposing_wall','exit_depth','below_cost','bad_evidence')
@@ -139,7 +140,7 @@ def still_valid(signal,tape,at,price):
     return None
 
 
-def entry_gate(signal,q,now,position,fee,slip,book,ioc_exit=None,require_ioc=False,previous_depth=None):
+def entry_gate(signal,q,now,position,fee,slip,book,ioc_exit=None,require_ioc=False,previous_depth=None,tape_rows=None,previous_transaction_at=None):
     quality=signal.get('quality')
     evidence=dict(version=VERSION,accepted=False)
     def reject(reason):
@@ -176,7 +177,10 @@ def entry_gate(signal,q,now,position,fee,slip,book,ioc_exit=None,require_ioc=Fal
     evidence['corridor']=path
     dynamics=depth_dynamics(previous_depth,capture_depth(book,q),sign,path['aggressive_usd_per_second'])
     evidence['depth_dynamics']=dynamics
+    matched=match_trades(previous_depth,capture_depth(book,q),sign,tape_rows,previous_transaction_at,getattr(book,'transaction_at',None))
+    evidence['trade_match']=matched
     if path['label']=='opposing_barrier':return reject('quality_opposing_barrier')
     if dynamics['label'] in ('opposing_build','support_withdrawal'):return reject('quality_'+dynamics['label'])
+    if matched['label']=='absorption_candidate':return reject('quality_absorption_candidate')
     evidence.update(accepted=True,reason='accepted')
     return None,evidence

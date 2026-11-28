@@ -19,7 +19,7 @@ class DepthBook:
         if exchange not in ('binance','bybit'):raise ValueError('unknown exchange')
         self.exchange=exchange;self.symbol=symbol
         self.limit=20 if exchange=='binance' else 50
-        self.bids={};self.asks={};self.seq=None;self.at=None;self._sides={}
+        self.bids={};self.asks={};self.seq=None;self.at=None;self.transaction_at=None;self._sides={}
     def update(self,msg):
         if not isinstance(msg,dict):return None
         if self.exchange=='binance':
@@ -46,6 +46,8 @@ class DepthBook:
         if type(at) is not int or type(u) is not int or at<=0 or u<=0:raise ValueError('invalid depth timestamp')
         if self.seq is not None and (u<=self.seq or at<self.at):raise ValueError('depth sequence reversal')
         if not bids or not asks or len(bids)>self.limit or len(asks)>self.limit or max(bids)>=min(asks):raise ValueError('invalid depth book')
+        tx=msg.get('T') if self.exchange=='binance' else None
+        self.transaction_at=tx if type(tx) is int and 0<tx<=at and at-tx<=250 else None
         self.bids=bids;self.asks=asks;self.at=at;self.seq=u;self._sides.clear()
         bid=max(bids);ask=min(asks)
         return at,float(bid),float(ask),float(bids[bid]),float(asks[ask]),u

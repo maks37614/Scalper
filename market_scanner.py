@@ -17,6 +17,7 @@ from micro_impulse import MicroTape
 from impulse_context import context
 from impulse_quality import assess as assess_quality, still_valid, REASONS as QUALITY_REASONS
 from market_universe import Universe,volume_trade,MIN_24H,TICKER_TTL
+from entry_trade_match import CandidateTape,publish_tape
 from websockets.exceptions import WebSocketException
 import websockets
 
@@ -206,14 +207,14 @@ class Scanner:
         self.universe=Universe() if binance_only else None
         self.exchanges=('binance',) if binance_only else tuple(URLS)
         self.universe_counts={};self.universe_count_at=0
-        self.catalogs={};self.shards={};self.tapes={};self.candidates={}
+        self.catalogs={};self.shards={};self.tapes={};self.candidates={};self.entry_tapes={}
         self.changed=asyncio.Event()
         self.hint=None;self.hint_at=0
         self.quality_rejected={k:0 for k in QUALITY_REASONS};self.detected=0;self.micro_counts={100:0,250:0,500:0};self.stale_events=0;self.reconnects=0;self.catalog_errors=0
 
     def clear(self,exchange,symbols):
         for s in symbols:
-            self.tapes.pop((exchange,s),None);self.candidates.pop((exchange,s),None)
+            self.tapes.pop((exchange,s),None);self.candidates.pop((exchange,s),None);self.entry_tapes.pop((exchange,s),None)
             if self.universe is not None:self.universe.clear(s)
         self.changed.set()
 
@@ -273,11 +274,16 @@ class Scanner:
                                 if withdrawn:
                                     self.candidates.pop(key,None);self.quality_rejected[withdrawn]+=1;self.changed.set()
                             if candidate:
+                                if QUALITY and exchange=='binance':self.entry_tapes[key]=CandidateTape(candidate)
                                 if universe_evidence is not None:candidate['universe']=universe_evidence
                                 self.detected+=1
                                 if 'micro_window' in candidate:self.micro_counts[candidate['micro_window']['window_ms']]+=1
                                 self.candidates[key]=candidate
                                 self.changed.set()
+                            active=self.entry_tapes.get(key)
+                            if active is not None and key in self.candidates and at==tape.last_at and event==tape.last_id:
+                                active.push(at,event,price,usd,sign)
+                            elif key not in self.candidates:self.entry_tapes.pop(key,None)
                         # Yield even while the websocket queue is continuously full.
                         await asyncio.sleep(0)
             except asyncio.CancelledError:raise
@@ -327,6 +333,8 @@ class Scanner:
     def snapshot(self,now):
         for k,s in list(self.candidates.items()):
             if not live_candidate(s,now) or (self.universe is not None and self.universe.evidence(k[1],now) is None):self.candidates.pop(k,None)
+        for k in list(self.entry_tapes):
+            if k not in self.candidates:self.entry_tapes.pop(k,None)
         ordered=sorted(self.candidates.values(),key=lambda s:(s['scanner_rank'],s['decision_at']),reverse=True)
         signals=ordered[:MAX_SIGNALS]
         # Bound snapshot bytes including the extra quality windows.
@@ -356,7 +364,9 @@ async def main():
     publish(path,[],'starting',dict(kind='independent_market_v1'))
     tasks=[asyncio.create_task(scanner.exchange(e)) for e in scanner.exchanges]
     if scanner.universe is not None:tasks.append(asyncio.create_task(scanner.refresh_universe()))
-    last=0;previous=None;seen={}
+    last=0;previous=None;seen={};tape_last=0.;tape_signature=None
+    tape_path=path.with_name('entry_tape.json')
+    if QUALITY:publish_tape(tape_path,[],{},NOW())
     try:
         while True:
             scanner.changed.clear()
@@ -364,6 +374,10 @@ async def main():
             signature=(status,tuple((s['exchange'],s['symbol'],s['signal_at']) for s in signals))
             if signature!=previous or time.monotonic()-last>=.8:
                 seen=publish(path,signals,status,meta,seen);previous=signature;last=time.monotonic()
+            if QUALITY and time.monotonic()-tape_last>=.05:
+                sig=tuple((t.identity,t.rows[-1][1] if t.rows else None) for s in signals if (t:=scanner.entry_tapes.get((s['exchange'],s['symbol']))) is not None)
+                if sig!=tape_signature or (sig and time.monotonic()-tape_last>=.2):
+                    publish_tape(tape_path,signals,scanner.entry_tapes,NOW());tape_signature=sig;tape_last=time.monotonic()
             # Wake immediately on a new candidate, with a 20ms minimum interval
             # to coalesce bursts and bound file writes. Idle heartbeat is unchanged.
             await asyncio.sleep(.02)
