@@ -17,7 +17,8 @@ class Test(unittest.TestCase):
   for direction in ('up','down'):
    s=dict(S,direction=direction);original=plan(s,Q,1000,N)
    p,reason=plan_checked(s,Q,1000,N,reverse=True)
-   self.assertIsNone(reason);self.assertEqual((p['sign'],p['stop'],p['target']),(-original['sign'],original['target'],original['stop']))
+   self.assertIsNone(reason);self.assertEqual((p['sign'],p['entry'],p['stop'],p['target']),(-original['sign'],original['entry'],original['target'],original['stop']))
+   self.assertEqual(p['entry_model'],'synthetic_same_entry')
    self.assertEqual(next_exit(p,p['target'],10,{}),'target')
    self.assertEqual(next_exit(p,p['stop'],10,{}),'stop')
    self.assertEqual(next_exit(p,p['entry'],15000,{}),'timeout')

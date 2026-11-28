@@ -34,6 +34,7 @@ def assess(signal, quote, now, slip=.0005, position=None, book=None, fee=.0006, 
     spread=(ask-bid)/mid*10000
     if not all(math.isfinite(x) for x in (signed,mid_move,spread,price)):
         return None
+    synthetic=position is not None and position.get('entry_model')=='synthetic_same_entry'
     age=now-signal['decision_at']
     impulse=assess_flow(signal,signal_sign*(mid/ref-1)*10000)
     ctx=at_entry(signal,now,signal_sign*(mid/ref-1)*10000)
@@ -44,7 +45,7 @@ def assess(signal, quote, now, slip=.0005, position=None, book=None, fee=.0006, 
     return dict(reverse=reverse,trade_direction=trade_signal['direction'],continuation=continuation,potential=potential,impulse=impulse,impulse_context=ctx,book_context=bk,scanner_route=signal.get('scanner_route','legacy'),decision_age_ms=age,activity_age_ms=now-signal['signal_at'],quote_age_ms=now-at,
                 hunter_delay_ms=signal['decision_at']-signal['signal_at'],
                 signed_entry_bps=signed,mid_move_bps=mid_move,spread_bps=spread,
-                execution_cost_bps=signed-mid_move,
+                execution_cost_bps=None if synthetic else signed-mid_move,
                 age_band='0-249' if age<250 else '250-499' if age<500 else '500-749' if age<750 else '750+',
                 drift_band='adverse' if mid_move < -3 else 'extended' if mid_move > 3 else 'near_reference',
-                price_source='modeled_fill' if position is not None else 'bbo_estimate')
+                price_source='synthetic_same_entry' if synthetic else 'modeled_fill' if position is not None else 'bbo_estimate')

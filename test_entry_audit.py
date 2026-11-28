@@ -31,6 +31,10 @@ class Tests(unittest.TestCase):
         self.assertEqual(a['trade_direction'],'down');self.assertTrue(a['reverse'])
         self.assertAlmostEqual(a['mid_move_bps'],-3.)
         self.assertIsNone(a['continuation'])
+    def test_synthetic_entry_not_claimed_as_execution(self):
+        a=assess(S,Q,N,position={'entry':100.15,'entry_model':'synthetic_same_entry'},reverse=True)
+        self.assertEqual(a['price_source'],'synthetic_same_entry')
+        self.assertIsNone(a['execution_cost_bps'])
     def test_bad_inputs(self):
         self.assertIsNone(assess(S,(N,101,100,10,10,1),N))
         self.assertIsNone(assess(dict(S,price=0),Q,N))
