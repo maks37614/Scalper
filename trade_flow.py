@@ -14,7 +14,7 @@ def positive(x):
 
 def row(key,at,side,price,qty):
     p,q=positive(price),positive(qty)
-    if type(at) is not int or at<=0 or not key or p is None or q is None or not math.isfinite(p*q):raise ValueError('invalid trade')
+    if type(at) is not int or at<=0 or not key or p is None or q is None or not math.isfinite(p*q) or p*q>1e12:raise ValueError('invalid trade')
     return key,at,side,p*q
 
 def parse_trades(exchange,symbol,msg):
@@ -44,9 +44,9 @@ def parse_trades(exchange,symbol,msg):
 class Flow:
     def __init__(self,opened_at,limit=8192):
         self.opened_at=opened_at;self.limit=limit;self.rows=deque();self.ids=set()
-        self.first=None;self.last=None;self.state='connecting'
+        self.first=None;self.last=None;self.state='connecting';self.cached=None;self.cached_at=-1.;self.cached_sign=None
     def reset(self):
-        self.rows.clear();self.ids.clear();self.first=self.last=None
+        self.rows.clear();self.ids.clear();self.first=self.last=None;self.cached=None
     def ingest(self,rows,wall,mono):
         if self.last is not None and mono-self.last>1:self.reset()
         while self.rows and self.rows[0][0]<mono-4.1:
@@ -66,6 +66,7 @@ class Flow:
         if self.state!='collecting':return result
         if self.first is None or mono-self.first<4 or self.last is None or mono-self.last>.6:
             result['status']='warming_or_stale';return result
+        if self.cached is not None and self.cached_sign==sign and 0<=mono-self.cached_at<.1:return dict(self.cached)
         prev=[r for r in self.rows if mono-4<=r[0]<mono-2]
         recent=[r for r in self.rows if mono-2<=r[0]<=mono]
         def stats(part):
@@ -75,8 +76,11 @@ class Flow:
         a,da=stats(prev);b,db=stats(recent)
         result.update(previous_usd=a,recent_usd=b,previous_delta_pct=100*da,recent_delta_pct=100*db,previous_events=len(prev),recent_events=len(recent))
         if min(len(prev),len(recent))<5 or min(a,b)<1000:
-            result['status']='insufficient';return result
+            result['status']='insufficient'
+            self.cached=dict(result);self.cached_at=mono;self.cached_sign=sign
+            return result
         result.update(status='ready',pace_ratio=b/a,opposite_flow=sign*da>=.20 and sign*db<=-.25 and b>=.5*a)
+        self.cached=dict(result);self.cached_at=mono;self.cached_sign=sign
         return result
 
 def should_exit(snapshot,position,quote,peak,elapsed_ms):
