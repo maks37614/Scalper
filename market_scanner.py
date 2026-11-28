@@ -13,6 +13,7 @@ from pathlib import Path
 from signal_diagnostics import first_seen
 from fast_impulse import shock_window,live_candidate
 from activity_profile import profile,qualifies
+from micro_impulse import MicroTape
 from websockets.exceptions import WebSocketException
 import websockets
 
@@ -21,6 +22,7 @@ SYMBOL=re.compile(r'[A-Z0-9]{1,32}USDT\Z')
 CAP=2048
 SHARD=80
 MAX_SIGNALS=25
+MICRO=os.getenv('SCALPER_MICRO','0')=='1'
 URLS={'binance':'wss://fstream.binance.com/market/ws','bybit':'wss://stream.bybit.com/v5/public/linear'}
 
 def catalog_rows(exchange,rows):
@@ -93,6 +95,7 @@ class Tape:
     # One bucket per observed second: [second, first, last, low, high, buy, sell, count, last_at].
     def __init__(self):
         self.rows=deque(maxlen=61);self.last_at=0;self.last_id=None;self.started=0;self.last_signal=0
+        self.micro=MicroTape() if MICRO else None
 
     def push(self,at,price,usd,sign,event,now,exchange,symbol):
         if not 0<=now-at<=1500:return None
@@ -101,6 +104,7 @@ class Tape:
         if at<self.last_at:return None
         if self.last_at and at-self.last_at>10000:
             self.rows.clear();self.started=0
+            if self.micro is not None:self.micro.rows.clear()
         if not self.started:self.started=at
         self.last_at=at;self.last_id=event
         second=at//1000;candidate=None
@@ -118,6 +122,11 @@ class Tape:
             if w is not None:
                 candidate=self.make_signal(w,at,now,exchange,symbol,price,'shock_1s')
                 candidate['shock_window']=w
+        if self.micro is not None:
+            evidence=self.micro.push(at,price,usd,sign,candidate is None and now-self.last_signal>=15000)
+            if evidence is not None:
+                candidate=self.make_signal(evidence,at,now,exchange,symbol,price,'micro_'+str(evidence['window_ms'])+'ms')
+                candidate['micro_window']=evidence
         return candidate
 
     def make_signal(self,w,at,now,exchange,symbol,price,route):
@@ -177,7 +186,7 @@ def publish(path,signals,status,meta,previous_seen=None):
 class Scanner:
     def __init__(self):
         self.catalogs={};self.shards={};self.tapes={};self.candidates={}
-        self.detected=0;self.stale_events=0;self.reconnects=0;self.catalog_errors=0
+        self.detected=0;self.micro_counts={100:0,250:0,500:0};self.stale_events=0;self.reconnects=0;self.catalog_errors=0
 
     def clear(self,exchange,symbols):
         for s in symbols:
@@ -219,6 +228,7 @@ class Scanner:
                             candidate=tape.push(at,price,usd,sign,event,now,exchange,s)
                             if candidate:
                                 self.detected+=1
+                                if 'micro_window' in candidate:self.micro_counts[candidate['micro_window']['window_ms']]+=1
                                 self.candidates[key]=candidate
                         # Yield even while the websocket queue is continuously full.
                         await asyncio.sleep(0)
@@ -262,6 +272,7 @@ class Scanner:
         ordered=sorted(self.candidates.values(),key=lambda s:(s['scanner_rank'],s['decision_at']),reverse=True)
         signals=ordered[:MAX_SIGNALS]
         meta=dict(kind='independent_market_v1',detected=self.detected,overflow=max(0,len(ordered)-MAX_SIGNALS),reconnects=self.reconnects,catalog_errors=self.catalog_errors,stale_events=self.stale_events,exported=len(signals))
+        meta.update(micro_enabled=int(MICRO),micro_100=self.micro_counts[100],micro_250=self.micro_counts[250],micro_500=self.micro_counts[500])
         for e in URLS:
             meta[e+'_catalog']=self.catalogs.get(e,0)
             meta[e+'_subscribed']=sum(n for (exchange,_),(n,at) in self.shards.items() if exchange==e and 0<=now-at<=15000)

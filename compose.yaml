@@ -2,6 +2,8 @@ services:
   scanner:
     build: .
     command: ["python", "-u", "market_scanner.py"]
+    environment:
+      SCALPER_MICRO: ${SCALPER_MICRO:-0}
     restart: unless-stopped
     init: true
     read_only: true
