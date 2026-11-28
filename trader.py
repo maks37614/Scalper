@@ -6,6 +6,7 @@ from strategy import MODES, stop_distance, next_exit
 from trade_flow import Flow, collect, should_exit
 from depth_book import DepthBook
 from liquidity import LiquidityAudit
+from market_audit import Vacuum, ImpulseAudit
 
 NOW=lambda:int(time.time()*1000)
 SIGNALS=Path(os.getenv('SIGNALS_FILE','/signals/signals.json'))
@@ -191,7 +192,7 @@ def log(event,**kwargs): print(json.dumps(dict(event=event,at=NOW(),**kwargs),al
 async def session(s,ledger,pool=None):
     p=None; opened=False; finalized=False; ws=None; best=worst=None; opened_monotonic=None; latched=None; depth_deadline=None; exit_state={}; flow=None; flow_task=None; flow_evidence=None
     started=time.monotonic(); exchange=s['exchange']; symbol=s['symbol']
-    route='cold';book=DepthBook(exchange,symbol) if DEPTH else None;depth_evidence=None;liquidity=None
+    route='cold';book=DepthBook(exchange,symbol) if DEPTH else None;depth_evidence=None;liquidity=None;impulse=None;opposing=None;support=None
     def quote_from(msg):return book.update(msg) if book is not None else parse_quote(exchange,symbol,msg)
     try:
         remaining=(s['decision_at']+1000-NOW())/1000
@@ -228,8 +229,13 @@ async def session(s,ledger,pool=None):
             ledger.open(s,p,route,q[0]);opened=True;opened_monotonic=time.monotonic()
             best=worst=p['sign']*((q[1] if p['sign']==1 else q[2])/p['entry']-1)*10000
             exit_state['peak']=q[1] if p['sign']==1 else q[2]
+            impulse=ImpulseAudit(p);depth_evidence={'impulse':impulse.summary()}
+            impulse.update(q[1] if p['sign']==1 else q[2],time.monotonic(),0)
             if book is not None:
-                depth_evidence={'entry':book.evidence(p['sign']),'entry_fill':p['entry_fill']}
+                depth_evidence.update(entry=book.evidence(p['sign']),entry_fill=p['entry_fill'])
+                opposing=Vacuum(p['sign']==1);support=Vacuum(p['sign']==-1)
+                opposing.update(book,time.monotonic());support.update(book,time.monotonic())
+                depth_evidence['vacuum']={'opposing':opposing.summary(),'support':support.summary()}
                 liquidity=LiquidityAudit(p['sign']);liquidity.update(book,time.monotonic())
                 depth_evidence['liquidity']=liquidity.summary()
             if STRATEGY=='adaptive':
@@ -258,9 +264,14 @@ async def session(s,ledger,pool=None):
             if flow is not None:
                 flow_evidence=flow.snapshot(time.monotonic(),p['sign'])
                 if not latched and FLOW_EXIT and should_exit(flow_evidence,p,quote,exit_state['peak'],elapsed):latched='flow_reversal'
+            audit_now=time.monotonic()
+            impulse.update(quote,audit_now,elapsed,flow_evidence)
+            depth_evidence['impulse']=impulse.summary()
             if liquidity is not None:
-                liquidity.update(book,time.monotonic(),flow_evidence)
+                liquidity.update(book,audit_now,flow_evidence)
+                opposing.update(book,audit_now);support.update(book,audit_now)
                 depth_evidence['liquidity']=liquidity.summary()
+                depth_evidence['vacuum']={'opposing':opposing.summary(),'support':support.summary()}
             result=exit_plan(p,q,p['opened_at']+elapsed,latched,book)
             if result:
                 reason,price,net=result

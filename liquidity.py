@@ -14,10 +14,12 @@ class LiquidityAudit:
         self.last_sample=mono
         side=book.side(self.sign==1)
         other=book.side(self.sign==-1)
-        if not side or not other:return
+        if not side or not other:
+            self.samples.clear();self.wall=self.trough=None;self.last=None;return
         mid=(side[0][0]+other[0][0])/2
         visible={p:p*q for p,q in side if abs(p/mid-1)<=.001}
-        if not visible:return
+        if not visible:
+            self.samples.clear();self.wall=self.trough=None;self.last=None;return
         if self.last is not None and mono-self.last>.6:
             self.samples.clear();self.wall=self.trough=None
         self.last=mono
@@ -30,7 +32,9 @@ class LiquidityAudit:
         if self.wall is not None:
             price,base,started=self.wall
             # Compare only if fixed price is still inside observed side and band.
-            comparable=min(side[0][0],side[-1][0])<=price<=max(side[0][0],side[-1][0]) and abs(price/mid-1)<=.001
+            comparable=min(side[0][0],side[-1][0])<price<max(side[0][0],side[-1][0]) and abs(price/mid-1)<=.001
+            # A present boundary level is comparable; a missing boundary is not.
+            comparable=comparable or price in visible
             if not comparable or mono-started>3:
                 self.wall=self.trough=None
             else:
