@@ -14,6 +14,7 @@ from signal_diagnostics import first_seen
 from fast_impulse import shock_window,live_candidate
 from activity_profile import profile,qualifies
 from micro_impulse import MicroTape
+from impulse_context import context
 from websockets.exceptions import WebSocketException
 import websockets
 
@@ -127,6 +128,8 @@ class Tape:
             if evidence is not None:
                 candidate=self.make_signal(evidence,at,now,exchange,symbol,price,'micro_'+str(evidence['window_ms'])+'ms')
                 candidate['micro_window']=evidence
+        if candidate is not None:
+            candidate['impulse_context']=context(self.rows,at,price,candidate['direction'])
         return candidate
 
     def make_signal(self,w,at,now,exchange,symbol,price,route):

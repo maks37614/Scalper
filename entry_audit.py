@@ -1,6 +1,7 @@
 """Paper entry diagnostics. No predictive score or change to trading gates."""
 import math
 from impulse_entry import assess_flow
+from impulse_context import at_entry
 
 def positive(x):
     try:
@@ -31,7 +32,7 @@ def assess(signal, quote, now, slip=.0005, position=None):
         return None
     age=now-signal['decision_at']
     impulse=assess_flow(signal,mid_move)
-    return dict(impulse=impulse,decision_age_ms=age,activity_age_ms=now-signal['signal_at'],quote_age_ms=now-at,
+    return dict(impulse=impulse,impulse_context=at_entry(signal,now,mid_move),scanner_route=signal.get('scanner_route','legacy'),decision_age_ms=age,activity_age_ms=now-signal['signal_at'],quote_age_ms=now-at,
                 hunter_delay_ms=signal['decision_at']-signal['signal_at'],
                 signed_entry_bps=signed,mid_move_bps=mid_move,spread_bps=spread,
                 execution_cost_bps=signed-mid_move,

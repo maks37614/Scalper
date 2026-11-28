@@ -125,7 +125,7 @@ def read_stats():
                 FROM shadow_results s JOIN paired p ON s.id=p.id GROUP BY s.variant ORDER BY s.variant
             """,(int(time.time()*1000)-7*86400000,))]
         except sqlite3.OperationalError:pass
-        stats['entry_groups']=[];stats['entry_rejections']=[];stats['impulse_groups']=[]
+        stats['entry_groups']=[];stats['entry_rejections']=[];stats['impulse_groups']=[];stats['context_groups']=[];stats['context_rejections']=[]
         try:
             entries={r['id']:json.loads(r['evidence']) for r in conn.execute('SELECT * FROM entry_metrics WHERE id IN (SELECT id FROM trades ORDER BY opened DESC LIMIT 50)')}
             for row in rows:row['entry_audit']=entries.get(row['id'],{})
@@ -149,6 +149,24 @@ def read_stats():
                 coalesce(sum(t.net>0),0) AS wins,avg(json_extract(e.evidence,'$.impulse.pace_ratio')) AS pace
                 FROM entry_metrics e JOIN trades t ON e.id=t.id
                 WHERE e.at>=? GROUP BY label,strategy,model ORDER BY strategy,model,label
+            """,(int(time.time()*1000)-7*86400000,))]
+            stats['context_groups']=[dict(r) for r in conn.execute("""
+                SELECT coalesce(json_extract(e.evidence,'$.impulse_context.label'),'missing') AS label,
+                coalesce(json_extract(e.evidence,'$.scanner_route'),'legacy') AS route,
+                coalesce(json_extract(t.position,'$.strategy'),'fixed') AS strategy,
+                coalesce(json_extract(t.position,'$.fill_model'),'bbo') AS model,
+                count(*) AS n,count(t.net) AS resolved,avg(t.net) AS mean_net,
+                sum(t.net) AS net,coalesce(sum(t.net>0),0) AS wins,
+                avg(json_extract(e.evidence,'$.impulse_context.retreat_pct')) AS retreat
+                FROM entry_metrics e JOIN trades t ON e.id=t.id
+                WHERE e.at>=? GROUP BY label,route,strategy,model ORDER BY route,strategy,model,label
+            """,(int(time.time()*1000)-7*86400000,))]
+            stats['context_rejections']=[dict(r) for r in conn.execute("""
+                SELECT coalesce(json_extract(e.evidence,'$.impulse_context.label'),'missing') AS label,
+                coalesce(json_extract(e.evidence,'$.scanner_route'),'legacy') AS route,o.outcome,count(*) AS n
+                FROM entry_metrics e JOIN outcomes o ON e.id=o.id
+                WHERE e.at>=? AND NOT EXISTS (SELECT 1 FROM trades t WHERE t.id=e.id)
+                GROUP BY label,route,o.outcome ORDER BY n DESC
             """,(int(time.time()*1000)-7*86400000,))]
             stats['entry_rejections']=[dict(r) for r in conn.execute("""
                 SELECT o.outcome,count(*) AS n,
@@ -227,6 +245,9 @@ def render():
         table += audit_table(('Стратегія','Модель','Причина виходу','Угоди з додатним піком','Сума піків USDT','Реалізовано USDT','Віддано USDT','Сер. віддано USDT','Реалізація %'),[(r['strategy'],r['model'],r['reason'],r['positive'],number(r['peak_sum']) if r['positive'] else '—',number(r['net_sum']) if r['positive'] else '—',number(r['giveback_sum']) if r['positive'] else '—',number(r['mean_giveback']),number(r['capture_pct'])) for r in s['exit_quality_groups']])
         table += '<h2>Якість входу за 7 днів</h2><p>Лише спостережені демоугоди; групи не є контрольованим A/B тестом. Невизначені виходи не враховуються в середньому PnL.</p>'
         table += audit_table(('Стратегія','Модель','Вихід за потоком','Вік рішення мс','Угоди','Відомий PnL','Сер. PnL USDT','Win rate %','Сер. відхилення bps'),[(r['strategy'],r['fill_model'],r['flow_exit'],r['age_band'],r['n'],r['resolved'],number(r['mean_net']),number(100*r['wins']/r['resolved']) if r['resolved'] else '—',number(r['drift'])) for r in s['entry_groups']])
+        table += '<h2>Ознаки виснаження перед входом (7 днів)</h2><p>Два неперекривні завершені вікна по 3 секунди та спостережений відкат. Це діагностика, не фільтр і не прогноз. stall_candidate не доводить поглинання без стакана. PnL лише відомих демовиходів, окремо за маршрутом, стратегією та моделлю виконання. Відхилені входи з оцінкою котирування не мають PnL.</p>'
+        table += audit_table(('Маршрут','Стратегія','Модель','Стан','Угоди','Відомий PnL','PnL USDT','Сер. PnL','Win rate %','Сер. відкат %'),[(r['route'],r['strategy'],r['model'],r['label'],r['n'],r['resolved'],number(r['net']),number(r['mean_net']),number(100*r['wins']/r['resolved']) if r['resolved'] else '—',number(r['retreat'],3)) for r in s['context_groups']])
+        table += audit_table(('Маршрут','Стан','Причина відхилення','Кількість'),[(r['route'],r['label'],r['outcome'],r['n']) for r in s['context_rejections']])
         table += '<h2>Стан імпульсу на вході (7 днів)</h2><p>Експериментальні ознаки за завершеними вікнами публічних угод, не прогноз і не фільтр. Прискорення порівнює останні 5 секунд з попередніми 10; missing — недостатні дані. Результати лише для прийнятих угод; невідомий PnL виключений.</p>'
         table += audit_table(('Стратегія','Модель','Стан','Угоди','Відомий PnL','Сер. PnL','Win rate %','Сер. темп'),[(r['strategy'],r['model'],r['label'],r['n'],r['resolved'],number(r['mean_net']),number(100*r['wins']/r['resolved']) if r['resolved'] else '—',number(r['pace'])) for r in s['impulse_groups']])
         table += '<h2>Відхилені входи з отриманою ціною (7 днів)</h2>'
@@ -269,10 +290,11 @@ def render_trade(trade_id):
             depth=optional('SELECT evidence FROM depth_metrics WHERE id=?')
             audit=(json.loads(depth[0]).get('position_audit') or {}) if depth else {}
             recording=optional('SELECT payload FROM replay_records WHERE id=?')
+        ctx=signal.get('impulse_context') or {}
         side='LONG' if p['sign']==1 else 'SHORT'
         title=f"{signal['symbol']} · {signal['exchange']} · {side}"
         quality=compare(audit.get('best_net'),row['net']);gap,ratio=quality['gap'],quality['ratio']
-        details=[('Час входу UTC',timestamp(row['opened'])),('Вхід',number(p['entry'],8)),('Початковий SL',number(p['stop'],8)),('TP',number(p['target'],8)),('Вихід',number(row['exit'],8)),('Причина',row['reason'] or 'open'),('Чистий PnL USDT',number(row['net'])),('Найкращий спостережений PnL',number(audit.get('best_net'))),('Різниця до спостереженого максимуму',number(gap)),('Реалізація піку %',number(ratio)),('Стан порівняння',quality['status']),('Просадка позиції USDT',number(audit.get('drawdown_usd'))),('Утримання мс',hold if hold is not None else '—')]
+        details=[('Час входу UTC',timestamp(row['opened'])),('Вхід',number(p['entry'],8)),('Початковий SL',number(p['stop'],8)),('TP',number(p['target'],8)),('Вихід',number(row['exit'],8)),('Причина',row['reason'] or 'open'),('Чистий PnL USDT',number(row['net'])),('Найкращий спостережений PnL',number(audit.get('best_net'))),('Різниця до спостереженого максимуму',number(gap)),('Реалізація піку %',number(ratio)),('Стан порівняння',quality['status']),('Просадка позиції USDT',number(audit.get('drawdown_usd'))),('Утримання мс',hold if hold is not None else '—'),('Маршрут сигналу',signal.get('scanner_route','—')),('Стан імпульсу до входу',ctx.get('label','—')),('Темп 3с / 3с',number(ctx.get('pace_ratio'))),('Delta за напрямом %',number(ctx.get('delta_recent'))),('Відкат від екстремуму %',number(ctx.get('retreat_pct'),3))]
         body='<h1>'+esc(title)+'</h1><div class="grid">'+''.join('<div><small>'+esc(k)+'</small><strong>'+esc(v)+'</strong></div>' for k,v in details)+'</div>'
         body+='<p>Різниця з максимумом є ретроспективною оцінкою, не доказом можливості передбачити найкращий вихід. Частку показано при додатному спостереженому максимумі, навіть якщо угода завершилася збитком. При відсутньому або суперечливому максимумі різниця не розраховується. Пропуски котирувань можуть занижувати спостережений максимум.</p>'
         if recording is None:body+='<p>Запис Replay відсутній або вже видалений за лімітом зберігання.</p>'
