@@ -34,7 +34,7 @@ def next_exit(p,quote,elapsed_ms,state,fee=.0006,slip=.0005):
     if sign*(quote-stop)<=0:return 'trailing_stop' if stop!=original else 'stop'
     if sign*(quote-target)>=0:return 'target'
     if elapsed_ms>=15000:return 'timeout'
-    if p.get('strategy','fixed')!='adaptive':return None
+    if p.get('base_strategy',p.get('strategy','fixed'))!='adaptive':return None
     best=sign*(peak/entry-1);move=sign*(quote/entry-1)
     if best>=.0045:
         breakeven=entry*(1+sign*fee)/(1-sign*fee)/(1-sign*slip)

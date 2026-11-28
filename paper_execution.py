@@ -121,6 +121,8 @@ def apply_entry(plan,fill,fee,slip,budget,equity):
         stop,target=reverse_levels(entry,sign,fee,slip)
     elif plan.get('reverse_fixed_levels'):
         stop=entry*(1-sign*.003);target=entry*(1+sign*.003)
+    elif plan.get('quality_version'):
+        stop=entry*(plan['stop']/plan['entry']);target=entry*(plan['target']/plan['entry'])
     else:stop,target=plan['stop'],plan['target']
     stopfill=stop*(1-sign*slip)
     risk=qty*(sign*(entry-stopfill)+fee*(entry+stopfill))
@@ -129,7 +131,7 @@ def apply_entry(plan,fill,fee,slip,budget,equity):
                 entry_model='delayed_ioc_depth',planned_risk=plan['planned_risk'],
                 arrival_stop_risk=risk,risk_overrun=risk>budget or entry*qty>equity,
                 stop_distance=abs(stop/entry-1),
-                entry_delta_bps=sign*(entry/plan['original_plan']['entry']-1)*10000)
+                entry_delta_bps=sign*(entry/(plan.get('original_plan') or plan)['entry']-1)*10000)
 
 
 def net_pnl(position,fill,fee):

@@ -15,6 +15,7 @@ from fast_impulse import shock_window,live_candidate
 from activity_profile import profile,qualifies
 from micro_impulse import MicroTape
 from impulse_context import context
+from impulse_quality import assess as assess_quality, REASONS as QUALITY_REASONS
 from websockets.exceptions import WebSocketException
 import websockets
 
@@ -24,6 +25,7 @@ CAP=2048
 SHARD=80
 MAX_SIGNALS=25
 MICRO=os.getenv('SCALPER_MICRO','0')=='1'
+QUALITY=os.getenv('SCALPER_QUALITY','0')=='1'
 URLS={'binance':'wss://fstream.binance.com/market/ws','bybit':'wss://stream.bybit.com/v5/public/linear'}
 
 def catalog_rows(exchange,rows):
@@ -94,11 +96,13 @@ def trade_rows(exchange,msg,allowed):
 
 class Tape:
     # One bucket per observed second: [second, first, last, low, high, buy, sell, count, last_at].
-    def __init__(self):
+    def __init__(self,quality=False):
+        self.quality=quality;self.quality_rejection=None
         self.rows=deque(maxlen=61);self.last_at=0;self.last_id=None;self.started=0;self.last_signal=0
-        self.micro=MicroTape() if MICRO else None
+        self.micro=MicroTape() if MICRO or quality else None
 
     def push(self,at,price,usd,sign,event,now,exchange,symbol):
+        self.quality_rejection=None
         if not 0<=now-at<=1500:return None
         if exchange=='binance' and self.last_id is not None and event<=self.last_id:return None
         if event==self.last_id:return None
@@ -124,12 +128,17 @@ class Tape:
                 candidate=self.make_signal(w,at,now,exchange,symbol,price,'shock_1s')
                 candidate['shock_window']=w
         if self.micro is not None:
-            evidence=self.micro.push(at,price,usd,sign,candidate is None and now-self.last_signal>=15000)
+            evidence=self.micro.push(at,price,usd,sign,MICRO and candidate is None and now-self.last_signal>=15000)
             if evidence is not None:
                 candidate=self.make_signal(evidence,at,now,exchange,symbol,price,'micro_'+str(evidence['window_ms'])+'ms')
                 candidate['micro_window']=evidence
         if candidate is not None:
             candidate['impulse_context']=context(self.rows,at,price,candidate['direction'])
+            if self.quality:
+                quality,vol=assess_quality(candidate,self.rows,self.micro.rows,at,price)
+                if not quality['accepted']:
+                    self.quality_rejection=quality['reason'];return None
+                candidate.update(quality=quality,volatility=vol,scanner_rank=quality['rank'])
         return candidate
 
     def make_signal(self,w,at,now,exchange,symbol,price,route):
@@ -193,7 +202,7 @@ class Scanner:
         self.catalogs={};self.shards={};self.tapes={};self.candidates={}
         self.changed=asyncio.Event()
         self.hint=None;self.hint_at=0
-        self.detected=0;self.micro_counts={100:0,250:0,500:0};self.stale_events=0;self.reconnects=0;self.catalog_errors=0
+        self.quality_rejected={k:0 for k in QUALITY_REASONS};self.detected=0;self.micro_counts={100:0,250:0,500:0};self.stale_events=0;self.reconnects=0;self.catalog_errors=0
 
     def clear(self,exchange,symbols):
         for s in symbols:
@@ -233,8 +242,11 @@ class Scanner:
                                 continue
                             self.shards[scope]=(len(symbols),now)
                             tape=self.tapes.get(key)
-                            if tape is None:tape=self.tapes[key]=Tape()
+                            if tape is None:tape=self.tapes[key]=Tape(QUALITY)
                             candidate=tape.push(at,price,usd,sign,event,now,exchange,s)
+                            if tape.quality_rejection:
+                                self.quality_rejected[tape.quality_rejection]+=1
+                                self.candidates.pop(key,None);self.changed.set()
                             if candidate:
                                 self.detected+=1
                                 if 'micro_window' in candidate:self.micro_counts[candidate['micro_window']['window_ms']]+=1
@@ -281,8 +293,10 @@ class Scanner:
             if not live_candidate(s,now):self.candidates.pop(k,None)
         ordered=sorted(self.candidates.values(),key=lambda s:(s['scanner_rank'],s['decision_at']),reverse=True)
         signals=ordered[:MAX_SIGNALS]
+        # Bound snapshot bytes including the extra quality windows.
+        while len(json.dumps(signals,separators=(',',':')).encode())>48000:signals.pop()
         meta=dict(kind='independent_market_v1',detected=self.detected,overflow=max(0,len(ordered)-MAX_SIGNALS),reconnects=self.reconnects,catalog_errors=self.catalog_errors,stale_events=self.stale_events,exported=len(signals))
-        meta.update(micro_enabled=int(MICRO),micro_100=self.micro_counts[100],micro_250=self.micro_counts[250],micro_500=self.micro_counts[500])
+        meta.update(quality_enabled=int(QUALITY),quality_rejected=sum(self.quality_rejected.values()),quality_reasons=self.quality_rejected.copy(),micro_enabled=int(MICRO),micro_100=self.micro_counts[100],micro_250=self.micro_counts[250],micro_500=self.micro_counts[500])
         for e in URLS:
             meta[e+'_catalog']=self.catalogs.get(e,0)
             meta[e+'_subscribed']=sum(n for (exchange,_),(n,at) in self.shards.items() if exchange==e and 0<=now-at<=15000)

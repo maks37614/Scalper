@@ -20,6 +20,7 @@ from fast_impulse import live_candidate,DECISION_TTL
 from risk_budget import INITIAL,RISK,minimum_budget,daily_budget
 from reverse_trade import reverse_plan, reverse_net_exit
 from paper_execution import RuleCache,setting,order_qty,ioc,apply_entry,net_pnl
+from impulse_quality import entry_gate
 
 NOW=lambda:int(time.time()*1000)
 SIGNALS=Path(os.getenv('SIGNALS_FILE','/signals/signals.json'))
@@ -27,13 +28,15 @@ SIGNAL_CACHE=SnapshotCache()
 DB=os.getenv('TRADER_DB','/data/trader.sqlite3')
 FEE=.0006; SLIP=.0005; STOP=.003; TARGET=.009; MAX_HOLD=15000
 STRATEGY=os.getenv('SCALPER_STRATEGY','fixed')
-REVERSE=os.getenv('SCALPER_REVERSE','0')=='1'
-EXECUTION=REVERSE and os.getenv('SCALPER_REALISTIC_EXECUTION','1')=='1'
+QUALITY=os.getenv('SCALPER_QUALITY','0')=='1'
+REVERSE=not QUALITY and os.getenv('SCALPER_REVERSE','0')=='1'
+EXECUTION=(REVERSE or QUALITY) and os.getenv('SCALPER_REALISTIC_EXECUTION','1')=='1'
 ENTRY_DELAY=setting('SCALPER_ENTRY_DELAY_MS',100,0,1000)
 EXIT_DELAY=setting('SCALPER_EXIT_DELAY_MS',100,0,1000)
 IOC_TOLERANCE=setting('SCALPER_IOC_TOLERANCE_BPS',50,1,1000)/10000
 FEES={e:setting('SCALPER_'+e.upper()+'_TAKER_FEE',FEE,0,.01) for e in ('binance','bybit')}
 RULES=RuleCache()
+STRATEGY_LABEL=('quality_exec_'+STRATEGY if EXECUTION else 'quality_'+STRATEGY) if QUALITY else ('reverse_exec_net30_30_'+STRATEGY if EXECUTION else 'reverse_market_net30_30_'+STRATEGY if REVERSE else STRATEGY)
 FLOW_EXIT=os.getenv('SCALPER_FLOW_EXIT','0')=='1'
 DEPTH=os.getenv('SCALPER_DEPTH','0')=='1'
 SHADOW=os.getenv('SCALPER_SHADOW','1')=='1'
@@ -130,7 +133,7 @@ def exit_plan(p,q,now,latched=None,book=None):
     else:
         if p['qty']>(bqty if sign==1 else aqty):return ('unresolved_depth',None,None)
         price=quote*(1-sign*SLIP)
-    net=sign*(price-p['entry'])*p['qty']-FEE*(price+p['entry'])*p['qty']
+    net=sign*(price-p['entry'])*p['qty']-p.get('fee',FEE)*(price+p['entry'])*p['qty']
     return reason,price,net
 
 class Ledger:
@@ -272,7 +275,7 @@ async def session(s,ledger,pool=None):
     p=None; opened=False; finalized=False; ws=None; best=worst=None; opened_monotonic=None; latched=None; depth_deadline=None; exit_state={}; flow=None; flow_task=None; flow_evidence=None
     started=time.monotonic(); trace={}; exchange=s['exchange']; symbol=s['symbol']
     fee=FEES[exchange] if EXECUTION else FEE;rule=RULES.get(exchange,symbol) if EXECUTION else None
-    exit_arrival=None;exit_trigger_at=None
+    exit_arrival=None;exit_trigger_at=None;quality_evidence=None
     route='cold';book=DepthBook(exchange,symbol) if DEPTH else None;depth_evidence=None;liquidity=None;impulse=None;opposing=None;support=None;shadow=None;risk_shadow=None;capture=None;position_audit=None;capture_end='observation_end'
     def quote_from(msg):return book.update(msg) if book is not None else parse_quote(exchange,symbol,msg)
     def choose_exit(q,elapsed):
@@ -286,8 +289,11 @@ async def session(s,ledger,pool=None):
     def evidence(q,now,position=None):
         result=assess(s,q,now,SLIP,position,book=book,fee=fee,reverse=REVERSE) or {}
         result['acquisition']=dict(trace,session_ms=round((time.monotonic()-started)*1000,2))
+        if QUALITY:result['quality']=dict(signal=s.get('quality'),entry=quality_evidence)
         return result
     try:
+        if QUALITY and not (isinstance(s.get('quality'),dict) and s['quality'].get('accepted') is True):
+            ledger.record(s,'quality_bad_evidence',dict(scanner_route=s.get('scanner_route'),quality=s.get('quality')));return
         if EXECUTION and (not DEPTH or rule is None):
             ledger.record(s,'execution_rules_missing' if DEPTH else 'execution_depth_required');return
         remaining=(s['decision_at']+DECISION_TTL-NOW())/1000
@@ -314,6 +320,11 @@ async def session(s,ledger,pool=None):
             p,rejection=plan_checked(s,q,ledger.equity(),now,ledger.remaining_risk(now),STRATEGY,book,reverse=REVERSE,fee=fee)
             if not p:
                 ledger.record(s,rejection,evidence(q,now));log('rejected_quote',symbol=symbol,reason=rejection,route=route);return
+            if QUALITY:
+                rejection,quality_evidence=entry_gate(s,q,NOW(),p,fee,SLIP,book)
+                if rejection:
+                    ledger.record(s,rejection,evidence(q,NOW(),p));log('quality_reject',symbol=symbol,reason=rejection);return
+                p.update(strategy=STRATEGY_LABEL,base_strategy=STRATEGY,quality_version=1,fee=fee,planned_risk=p['qty']*(abs(p['entry']-p['stop']*(1-p['sign']*SLIP))+fee*(p['entry']+p['stop']*(1-p['sign']*SLIP))))
             admission_now=NOW()
             if not eligible(s,admission_now):
                 ledger.record(s,'signal_expired',evidence(q,admission_now,p));return
@@ -342,9 +353,9 @@ async def session(s,ledger,pool=None):
                 admission_now=NOW()
             now=admission_now;p['opened_at']=now
             p['flow_exit_enabled']=FLOW_EXIT and STRATEGY=='adaptive' and not REVERSE
-            ledger.open(s,p,route,q[0],evidence(q,now,p),SHADOW and not REVERSE);opened=True;opened_monotonic=time.monotonic()
-            if SHADOW and not REVERSE:shadow=Shadow(p)
-            if RISK_SHADOW and not REVERSE:
+            ledger.open(s,p,route,q[0],evidence(q,now,p),SHADOW and not REVERSE and not EXECUTION);opened=True;opened_monotonic=time.monotonic()
+            if SHADOW and not REVERSE and not EXECUTION:shadow=Shadow(p)
+            if RISK_SHADOW and not REVERSE and not EXECUTION:
                 risk_shadow=RiskShadow(s,q,book,FEE,SLIP)
                 ledger.risk_shadow_open(s,risk_shadow,p['fill_model'],p['opened_at'])
             if REPLAY:capture=Capture(p,fee,SLIP)
@@ -505,14 +516,14 @@ async def main():
     try:ledger=Ledger(DB)
     except BaseException:
         os.close(lock);raise
-    if EXECUTION and not DEPTH:
+    if (EXECUTION or QUALITY) and not DEPTH:
         ledger.db.close();os.close(lock);raise ValueError('SCALPER_REALISTIC_EXECUTION requires SCALPER_DEPTH=1')
     pool=WarmPool(DEPTH);pool.start();task=None
     rule_tasks=[asyncio.create_task(RULES.refresh(e,log)) for e in FEES] if EXECUTION else []
     stop=asyncio.Event()
     loop=asyncio.get_running_loop()
     for sig in (signal.SIGTERM,signal.SIGINT):loop.add_signal_handler(sig,stop.set)
-    log('startup',strategy=('reverse_exec_net30_30_'+STRATEGY if EXECUTION else 'reverse_market_net30_30_'+STRATEGY if REVERSE else STRATEGY),reverse=REVERSE,depth=DEPTH,shadow=SHADOW and not REVERSE,risk_shadow=RISK_SHADOW and not REVERSE,replay=REPLAY,flow_exit=FLOW_EXIT and STRATEGY=='adaptive' and not REVERSE,summary=ledger.summary());last_attempt=0.;last_status=0.;last_diag=0.;last_bridge=None
+    log('startup',strategy=STRATEGY_LABEL,reverse=REVERSE,quality=QUALITY,depth=DEPTH,shadow=SHADOW and not REVERSE and not EXECUTION,risk_shadow=RISK_SHADOW and not REVERSE and not EXECUTION,replay=REPLAY,flow_exit=FLOW_EXIT and STRATEGY=='adaptive' and not REVERSE,summary=ledger.summary());last_attempt=0.;last_status=0.;last_diag=0.;last_bridge=None
     seen=set(); pending={}; initialized=False; idle_gate=IdleGate()
     try:
         while not stop.is_set():
@@ -543,7 +554,7 @@ async def main():
                     ledger.missed_if_available(s,'expired_without_attempt' if bridge_status=='ok' else 'bridge_unavailable')
                     pending.pop(key,None)
             if time.monotonic()-last_diag>=2 or bridge_status!=last_bridge:
-                ledger.diagnostics(at=now,strategy=('reverse_exec_net30_30_'+STRATEGY if EXECUTION else 'reverse_market_net30_30_'+STRATEGY if REVERSE else STRATEGY),reverse=REVERSE,depth=DEPTH,shadow=SHADOW and not REVERSE,risk_shadow=RISK_SHADOW and not REVERSE,replay=REPLAY,flow_exit=FLOW_EXIT and STRATEGY=='adaptive' and not REVERSE,bridge_status=bridge_status,bridge_at=bridge_at,source=source_meta,history_count=len(signals),fresh_count=len(valid),newest=newest,can_trade=not block and bridge_status=='ok',block_reason=block,quote_ready=pool.ready(),execution_rules=rules_ready,execution_enabled=EXECUTION,execution_fees=FEES if EXECUTION else {},execution_entry_delay_ms=ENTRY_DELAY if EXECUTION else None,execution_exit_delay_ms=EXIT_DELAY if EXECUTION else None)
+                ledger.diagnostics(at=now,strategy=STRATEGY_LABEL,reverse=REVERSE,depth=DEPTH,shadow=SHADOW and not REVERSE and not EXECUTION,risk_shadow=RISK_SHADOW and not REVERSE and not EXECUTION,replay=REPLAY,flow_exit=FLOW_EXIT and STRATEGY=='adaptive' and not REVERSE,bridge_status=bridge_status,bridge_at=bridge_at,source=source_meta,history_count=len(signals),fresh_count=len(valid),newest=newest,can_trade=not block and bridge_status=='ok',block_reason=block,quote_ready=pool.ready(),execution_rules=rules_ready,execution_enabled=EXECUTION,execution_fees=FEES if EXECUTION else {},execution_entry_delay_ms=ENTRY_DELAY if EXECUTION else None,execution_exit_delay_ms=EXIT_DELAY if EXECUTION else None)
                 last_diag=time.monotonic()
                 if bridge_status!=last_bridge:log('bridge',status=bridge_status);last_bridge=bridge_status
             if time.monotonic()-last_status>=60:

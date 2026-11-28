@@ -3,7 +3,8 @@ services:
     build: .
     command: ["python", "-u", "market_scanner.py"]
     environment:
-      SCALPER_MICRO: ${SCALPER_MICRO:-0}
+      SCALPER_MICRO: ${SCALPER_MICRO:-1}
+      SCALPER_QUALITY: "1"
     restart: unless-stopped
     init: true
     read_only: true
@@ -27,7 +28,8 @@ services:
     security_opt: [no-new-privileges:true]
     environment:
       SCALPER_STRATEGY: ${SCALPER_STRATEGY:-fixed}
-      SCALPER_REVERSE: ${SCALPER_REVERSE:-0}
+      SCALPER_REVERSE: "0"
+      SCALPER_QUALITY: "1"
       SCALPER_REALISTIC_EXECUTION: ${SCALPER_REALISTIC_EXECUTION:-1}
       SCALPER_ENTRY_DELAY_MS: ${SCALPER_ENTRY_DELAY_MS:-100}
       SCALPER_EXIT_DELAY_MS: ${SCALPER_EXIT_DELAY_MS:-100}

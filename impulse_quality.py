@@ -1,0 +1,111 @@
+"""Causal impulse-continuation admission. Heuristic, not a forecast."""
+import math
+from statistics import median
+from entry_potential import evaluate as potential
+from entry_book_context import evaluate as book_context
+
+VERSION=1
+REASONS=('history','weak_move','weak_delta','micro_missing','micro_stall','opposite_flow','retracing','weakening','inefficient','quote_reversal','book_missing','opposing_wall','exit_depth','below_cost','bad_evidence')
+
+
+def volatility(rows,end):
+    ranges=[]
+    for start in range(end-60,end-15,5):
+        part=[r for r in rows if start<=r[0]<start+5]
+        if len(part)==5:ranges.append(100*(max(r[4] for r in part)/min(r[3] for r in part)-1))
+    recent=[r for r in rows if end-5<=r[0]<end]
+    if len(ranges)<7 or len(recent)!=5:return None
+    ranges.sort()
+    return dict(baselineWindows=len(ranges),medianRangePct=median(ranges),
+                p90RangePct=ranges[math.ceil(len(ranges)*.9)-1],
+                recentRangePct=100*(max(r[4] for r in recent)/min(r[3] for r in recent)-1))
+
+
+def window(rows,end,n,sign,micro=False,offset=0):
+    end-=offset
+    part=[r for r in rows if end-n<=r[0]<end]
+    if len(part)<max(1,(n+1)//2) or part[-1][0]!=end-1:return None
+    b,s,c=(3,4,5) if micro else (5,6,7)
+    usd=sum(r[b]+r[s] for r in part)
+    if usd<=0:return None
+    anchor=next((r[2] for r in rows if r[0]==end-n-1),part[0][1])
+    progress=sign*100*(part[-1][2]/anchor-1)
+    delta=sign*100*sum(r[b]-r[s] for r in part)/usd
+    aggressive=usd*(1+delta/100)/2
+    return dict(move=progress,delta=delta,usd=usd,events=sum(r[c] for r in part),
+                efficiency=progress/(aggressive/10000) if aggressive>0 else None)
+
+
+def assess(signal,rows,micro_rows,at,price):
+    sign=1 if signal['direction']=='up' else -1
+    end=at//1000;bucket=at//50
+    v=volatility(rows,end)
+    out=dict(version=VERSION,at=at,accepted=False,reason='history',windows={})
+    if v is None:return out,None
+    route=signal['scanner_route']
+    raw=(signal.get('flow_windows') or {}).get('5') if route=='flow_5s' else signal.get('shock_window') if route=='shock_1s' else signal.get('micro_window')
+    if not raw:return out,v
+    duration=5000 if route=='flow_5s' else 1000 if route=='shock_1s' else raw['window_ms']
+    progress=sign*raw['movePct']
+    floor=max(.25,min(.60,2*v['medianRangePct']*math.sqrt(duration/5000)))
+    out.update(progress_pct=progress,move_floor_pct=floor,delta_pct=sign*raw['deltaPct'])
+    def reject(reason):
+        out['reason']=reason
+        return out,v
+    if progress<floor:return reject('weak_move')
+    if sign*raw['deltaPct']<35:return reject('weak_delta')
+    windows=out['windows']
+    for n in (1,3,5):
+        windows[str(n*1000)]=window(rows,end,n,sign)
+    for n in (2,5,10):
+        windows[str(n*50)]=window(micro_rows,bucket,n,sign,True)
+    recent=windows['500'];old=window(micro_rows,bucket,10,sign,True,10)
+    out['previous_500']=old
+    latest=next((r for r in reversed(micro_rows) if r[0]<bucket),None)
+    if recent is None or latest is None or not 0<=at-latest[6]<=100:return reject('micro_missing')
+    if sign*100*(price/latest[2]-1)<-.04:return reject('retracing')
+    for k,w in windows.items():
+        if w and w['events']>=2 and w['delta']<=-25 and w['move']<=-.02:return reject('opposite_flow')
+    if recent['events']<3 or recent['move']<.02 or recent['delta']<25:return reject('micro_stall')
+    if old and old['move']>=.02 and old['usd']>=500:
+        out['pace_500']=recent['usd']/old['usd']
+        if recent['usd']>=old['usd']*.8 and old['efficiency'] and recent['efficiency'] is not None and recent['efficiency']<old['efficiency']*.35:return reject('inefficient')
+        if recent['usd']<old['usd']*.5 and recent['move']<old['move']*.5:return reject('weakening')
+    ctx=signal.get('impulse_context') or {}
+    if ctx.get('label')=='retracing':return reject('retracing')
+    if route=='flow_5s' and ctx.get('label') in ('weakening','stall_candidate'):return reject('weakening')
+    out.update(accepted=True,reason='accepted',
+               rank=round(min(5,progress/floor)*30+sign*raw['deltaPct']*.25+min(10,recent['move']/.02)*3+recent['delta']*.15,4))
+    return out,v
+
+
+def entry_gate(signal,q,now,position,fee,slip,book):
+    quality=signal.get('quality')
+    evidence=dict(version=VERSION,accepted=False)
+    def reject(reason):
+        evidence['reason']=reason
+        return reason,evidence
+    if not isinstance(quality,dict) or quality.get('version')!=VERSION or quality.get('accepted') is not True:return reject('quality_bad_evidence')
+    progress=quality.get('progress_pct')
+    if type(progress) not in (int,float) or not math.isfinite(progress) or progress<=0:return reject('quality_bad_evidence')
+    if not 0<=now-quality.get('at',0)<=1500:return reject('quality_bad_evidence')
+    sign=position['sign'];mid=(q[1]+q[2])/2
+    drift=sign*10000*(mid/signal['price']-1)
+    evidence['drift_bps']=drift
+    if drift < -3:return reject('quality_quote_reversal')
+    ctx=book_context(signal,q,now,book,signal.get('impulse_context'))
+    evidence['book']=ctx
+    if ctx.get('book_status')!='sampled':return reject('quality_book_missing')
+    if ctx.get('label')=='quote_reversal':return reject('quality_quote_reversal')
+    recent=(quality.get('windows') or {}).get('500') or {}
+    aggressive=recent.get('usd',0)*(1+recent.get('delta',0)/100)/2
+    if ctx.get('label')=='stall_with_wall' or (ctx.get('label')=='opposing_wall' and ctx.get('wall_usd',0)>=2*aggressive):
+        return reject('quality_opposing_wall')
+    cost=potential(sign,position['entry'],q,fee,slip,position=position,book=book)
+    evidence['cost']=cost
+    if not cost or cost.get('current_fill_status')!='modeled':return reject('quality_exit_depth')
+    hurdle=cost['full_size_hurdle_bps']
+    evidence['past_progress_bps']=progress*100
+    if progress*100<1.05*hurdle:return reject('quality_below_cost')
+    evidence.update(accepted=True,reason='accepted')
+    return None,evidence
