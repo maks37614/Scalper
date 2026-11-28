@@ -12,6 +12,8 @@ from urllib.parse import urlsplit, parse_qs
 from replay_capture import decode
 from trade_view import ID, link, samples, net_series, exit_quality, chart, num
 from exit_quality import compare, aggregate
+from trail_replay import evaluate as evaluate_trailing
+import zlib
 
 DB = 'file:/data/trader.sqlite3?mode=ro'
 
@@ -285,8 +287,16 @@ def render_trade(trade_id):
                 net=net_series(data,hold)
                 body+='<h2>Модельний PnL до виходу</h2><p>Тільки записані оцінки виконання повного обсягу; розриви при відсутній ліквідності або інтервалі понад секунду. Без відомого часу виходу графік PnL не будується.</p>'
                 body+=chart([('PnL',net,'#80d8c1')],[('0 USDT',0,'#657184')],[(hold,row['net'],'Вихід','#f2bc78')] if hold is not None and num(row['net']) else [],unit='USDT')
+                try:
+                    alternatives=evaluate_trailing(data,p)
+                    body+='<h2>Replay: фіксація чистого прибутку</h2><p>Експериментальні виходи для того самого входу та обсягу, початкового SL і TP. Активація/відступ у назві — bps чистого PnL від номіналу позиції. Контроль без трейлінгу; всі сценарії без flow/fade. Можуть використовувати записані котирування після основного виходу. Невідомий результат не замінюється нулем.</p><table><thead><tr><th>Сценарій</th><th>Причина</th><th>PnL USDT</th><th>Пік USDT</th><th>Час мс</th></tr></thead><tbody>'
+                    for name,r in alternatives.items():
+                        body+='<tr>'+''.join('<td>'+esc(v)+'</td>' for v in (name,r['reason'],number(r['net']),number(r['peak_net']),r['hold_ms'] if r['hold_ms'] is not None else '—'))+'</tr>'
+                    body+='</tbody></table>'
+                except (ValueError,TypeError,KeyError,OverflowError,IndexError):
+                    body+='<p>Недостатньо коректних даних для порівняння трейлінгу.</p>'
                 body+='<p>Кадрів: '+esc(len(points))+' · '+('Запис обрізано. ' if data['truncated'] else '')+'Причина завершення запису: '+esc(data['end_reason'])+'. Не повний ринковий потік.</p>'
-            except (ValueError,TypeError,KeyError,OverflowError,IndexError):body+='<p>Запис Replay пошкоджений або несумісний.</p>'
+            except (ValueError,TypeError,KeyError,OverflowError,IndexError,zlib.error):body+='<p>Запис Replay пошкоджений або несумісний.</p>'
         page='<!doctype html><html lang="uk"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Scalper · Угода</title><style>:root{color-scheme:dark;font-family:system-ui}body{background:#101319;color:#e7ebf1;margin:24px}main{max-width:1150px;margin:auto}a{color:#80d8c1}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px}.grid div{border:1px solid #303743;padding:12px;border-radius:8px}small,strong{display:block}p,small{color:#aab3c0}</style><main><a href="/">← Статистика</a>'+body+'</main></html>'
         return 200,page.encode('utf-8')
     except (sqlite3.Error,ValueError,TypeError,KeyError,OverflowError,OSError):

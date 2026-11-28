@@ -26,3 +26,5 @@
 !position_audit.py
 !trade_view.py
 !exit_quality.py
+!trail_replay.py
+!trail_report.py
