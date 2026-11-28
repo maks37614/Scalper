@@ -3,12 +3,14 @@ import asyncio, fcntl, json, math, os, re, signal, sqlite3, time
 from pathlib import Path
 from warm_quotes import WarmPool, connect, subscription
 from strategy import MODES, stop_distance, next_exit
+from trade_flow import Flow, collect, should_exit
 
 NOW=lambda:int(time.time()*1000)
 SIGNALS=Path(os.getenv('SIGNALS_FILE','/signals/signals.json'))
 DB=os.getenv('TRADER_DB','/data/trader.sqlite3')
 FEE=.0006; SLIP=.0005; STOP=.003; TARGET=.009; RISK=.0025; INITIAL=1000.; MAX_HOLD=15000
 STRATEGY=os.getenv('SCALPER_STRATEGY','fixed')
+FLOW_EXIT=os.getenv('SCALPER_FLOW_EXIT','0')=='1'
 
 def pos(x):
     try: return type(x) in (int,float) and math.isfinite(x) and x>0
@@ -94,6 +96,7 @@ class Ledger:
             for table in ('observations','outcomes','attempts'):
                 self.db.execute(f'CREATE INDEX IF NOT EXISTS {table}_at_idx ON {table}(at)')
             self.db.execute('CREATE TABLE IF NOT EXISTS execution_metrics(id TEXT PRIMARY KEY, route TEXT NOT NULL, decision_age_ms INTEGER NOT NULL, quote_age_ms INTEGER NOT NULL, best_bps REAL, worst_bps REAL, hold_ms INTEGER)')
+            self.db.execute('CREATE TABLE IF NOT EXISTS flow_metrics(id TEXT PRIMARY KEY, evidence TEXT NOT NULL)')
             now=NOW()
             # Repair legacy interrupted transactions and keep the outcome consistent with the trade.
             for key,raw,reason,closed in self.db.execute("SELECT id,signal,reason,closed FROM trades WHERE closed IS NULL OR id NOT IN (SELECT id FROM outcomes) OR reason != (SELECT outcome FROM outcomes WHERE outcomes.id=trades.id)").fetchall():
@@ -145,10 +148,10 @@ class Ledger:
             self.db.execute('INSERT INTO trades(id,signal,opened,position) VALUES(?,?,?,?)',(ident(s),json.dumps(s,allow_nan=False),p['opened_at'],json.dumps(p,allow_nan=False)))
             self._record(s,'entry',p['opened_at'])
             self.db.execute('INSERT INTO execution_metrics(id,route,decision_age_ms,quote_age_ms) VALUES(?,?,?,?)',(ident(s),route,p['opened_at']-s['decision_at'],p['opened_at']-quote_at if quote_at is not None else -1))
-    def close(self,s,reason,price=None,net=None,metrics=None):
+    def close(self,s,reason,price=None,net=None,metrics=None,flow=None):
         if reason.startswith('unresolved'):
             if price is not None or net is not None: raise ValueError('unresolved fill cannot have pnl')
-        elif reason not in ('stop','target','timeout','trailing_stop','price_fade') or not pos(price) or type(net) not in (float,int) or not math.isfinite(net):
+        elif reason not in ('stop','target','timeout','trailing_stop','price_fade','flow_reversal') or not pos(price) or type(net) not in (float,int) or not math.isfinite(net):
             raise ValueError('invalid resolved fill')
         now=NOW()
         with self.db:
@@ -156,6 +159,7 @@ class Ledger:
             if changed:
                 self._record(s,reason,now)
                 if metrics is not None:self.db.execute('UPDATE execution_metrics SET best_bps=?,worst_bps=?,hold_ms=? WHERE id=?',(*metrics,ident(s)))
+                if flow is not None:self.db.execute('INSERT OR REPLACE INTO flow_metrics VALUES (?,?)',(ident(s),json.dumps(flow,allow_nan=False)))
         return bool(changed)
     def summary(self):
         n,w,l,unresolved,net,gain,loss=self.db.execute("SELECT count(*),coalesce(sum(net>0),0),coalesce(sum(net<0),0),coalesce(sum(reason LIKE 'unresolved%'),0),coalesce(sum(net),0),coalesce(sum(CASE WHEN net>0 THEN net END),0),coalesce(-sum(CASE WHEN net<0 THEN net END),0) FROM trades").fetchone()
@@ -164,7 +168,7 @@ class Ledger:
 def log(event,**kwargs): print(json.dumps(dict(event=event,at=NOW(),**kwargs),allow_nan=False),flush=True)
 
 async def session(s,ledger,pool=None):
-    p=None; opened=False; finalized=False; ws=None; best=worst=None; opened_monotonic=None; latched=None; depth_deadline=None; exit_state={}
+    p=None; opened=False; finalized=False; ws=None; best=worst=None; opened_monotonic=None; latched=None; depth_deadline=None; exit_state={}; flow=None; flow_task=None; flow_evidence=None
     started=time.monotonic(); exchange=s['exchange']; symbol=s['symbol']
     route='cold'
     try:
@@ -201,6 +205,8 @@ async def session(s,ledger,pool=None):
             ledger.open(s,p,route,q[0]);opened=True;opened_monotonic=time.monotonic()
             best=worst=p['sign']*((q[1] if p['sign']==1 else q[2])/p['entry']-1)*10000
             exit_state['peak']=q[1] if p['sign']==1 else q[2]
+            if STRATEGY=='adaptive':
+                flow=Flow(p['opened_at']);flow_task=asyncio.create_task(collect(exchange,symbol,flow))
         log('entry',signal=s,position=p,decision_latency_ms=p['opened_at']-s['decision_at'],route=route,quote_age_ms=p['opened_at']-q[0])
         last=q; last_monotonic=time.monotonic()
         gap=4.5 if exchange=='bybit' else 3.
@@ -220,7 +226,11 @@ async def session(s,ledger,pool=None):
             elapsed=int((time.monotonic()-opened_monotonic)*1000)
             mark=p['sign']*((q[1] if p['sign']==1 else q[2])/p['entry']-1)*10000
             best=max(best,mark);worst=min(worst,mark)
-            latched=latched or next_exit(p,q[1] if p['sign']==1 else q[2],elapsed,exit_state,FEE,SLIP)
+            quote=q[1] if p['sign']==1 else q[2]
+            latched=latched or next_exit(p,quote,elapsed,exit_state,FEE,SLIP)
+            if flow is not None:
+                flow_evidence=flow.snapshot(time.monotonic(),p['sign'])
+                if not latched and FLOW_EXIT and should_exit(flow_evidence,p,quote,exit_state['peak'],elapsed):latched='flow_reversal'
             result=exit_plan(p,q,p['opened_at']+elapsed,latched)
             if result:
                 reason,price,net=result
@@ -229,11 +239,11 @@ async def session(s,ledger,pool=None):
                         depth_deadline=time.monotonic()+.75
                         log('exit_depth_wait',symbol=symbol,trigger=latched)
                     if time.monotonic()<depth_deadline:continue
-                ledger.close(s,reason,price,net,(best,worst,elapsed));finalized=True
+                ledger.close(s,reason,price,net,(best,worst,elapsed),flow_evidence);finalized=True
                 log('exit',symbol=symbol,reason=reason,price=price,net=net,summary=ledger.summary());return
     except asyncio.CancelledError:
         if opened and not finalized:
-            ledger.close(s,'unresolved_shutdown',metrics=(best,worst,int((time.monotonic()-opened_monotonic)*1000)))
+            ledger.close(s,'unresolved_shutdown',metrics=(best,worst,int((time.monotonic()-opened_monotonic)*1000)),flow=flow.snapshot(time.monotonic(),p['sign']) if flow else None)
         elif not opened and not finalized:ledger.record(s,'cancelled_before_entry')
         raise
     except sqlite3.Error:
@@ -242,12 +252,14 @@ async def session(s,ledger,pool=None):
     except Exception as exc:
         if opened and not finalized:
             reason='unresolved_depth' if depth_deadline is not None else 'unresolved_stream'
-            ledger.close(s,reason,metrics=(best,worst,int((time.monotonic()-opened_monotonic)*1000)))
+            ledger.close(s,reason,metrics=(best,worst,int((time.monotonic()-opened_monotonic)*1000)),flow=flow.snapshot(time.monotonic(),p['sign']) if flow else None)
             log('unresolved',symbol=symbol,reason=reason,error=type(exc).__name__)
         elif not finalized:
             ledger.record(s,'no_fill_'+type(exc).__name__)
             log('no_fill',symbol=symbol,error=type(exc).__name__,route=route,elapsed_ms=int((time.monotonic()-started)*1000))
     finally:
+        if flow_task is not None:
+            flow_task.cancel();await asyncio.gather(flow_task,return_exceptions=True)
         if ws is not None:
             try:await ws.close()
             except Exception:pass
@@ -275,7 +287,7 @@ async def main():
     stop=asyncio.Event()
     loop=asyncio.get_running_loop()
     for sig in (signal.SIGTERM,signal.SIGINT):loop.add_signal_handler(sig,stop.set)
-    log('startup',strategy=STRATEGY,summary=ledger.summary());last_attempt=0.;last_status=0.;last_diag=0.;last_bridge=None
+    log('startup',strategy=STRATEGY,flow_exit=FLOW_EXIT and STRATEGY=='adaptive',summary=ledger.summary());last_attempt=0.;last_status=0.;last_diag=0.;last_bridge=None
     seen=set(); pending={}; initialized=False
     try:
         while not stop.is_set():
@@ -303,7 +315,7 @@ async def main():
                     ledger.missed_if_available(s,'expired_without_attempt' if bridge_status=='ok' else 'bridge_unavailable')
                     pending.pop(key,None)
             if time.monotonic()-last_diag>=2 or bridge_status!=last_bridge:
-                ledger.diagnostics(at=now,strategy=STRATEGY,bridge_status=bridge_status,bridge_at=bridge_at,history_count=len(signals),fresh_count=len(valid),newest=newest,can_trade=not block and bridge_status=='ok',block_reason=block,quote_ready=pool.ready())
+                ledger.diagnostics(at=now,strategy=STRATEGY,flow_exit=FLOW_EXIT and STRATEGY=='adaptive',bridge_status=bridge_status,bridge_at=bridge_at,history_count=len(signals),fresh_count=len(valid),newest=newest,can_trade=not block and bridge_status=='ok',block_reason=block,quote_ready=pool.ready())
                 last_diag=time.monotonic()
                 if bridge_status!=last_bridge:log('bridge',status=bridge_status);last_bridge=bridge_status
             if time.monotonic()-last_status>=60:
