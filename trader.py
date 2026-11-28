@@ -517,7 +517,7 @@ async def main():
     except BaseException:
         os.close(lock);raise
     if (EXECUTION or QUALITY) and not DEPTH:
-        ledger.db.close();os.close(lock);raise ValueError('SCALPER_REALISTIC_EXECUTION requires SCALPER_DEPTH=1')
+        ledger.db.close();os.close(lock);raise ValueError('Quality or realistic execution requires SCALPER_DEPTH=1')
     pool=WarmPool(DEPTH);pool.start();task=None
     rule_tasks=[asyncio.create_task(RULES.refresh(e,log)) for e in FEES] if EXECUTION else []
     stop=asyncio.Event()

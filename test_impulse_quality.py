@@ -26,6 +26,9 @@ class Tests(unittest.TestCase):
             s,r,m=sample(sign);q,v=assess(s,r,m,N,s['price'])
             self.assertTrue(q['accepted'],q);self.assertEqual(len(q['windows']),6)
             self.assertGreaterEqual(v['baselineWindows'],7)
+    def test_100ms_aggregate_cadence(self):
+        s,r,m=sample();m=m[::2]
+        self.assertTrue(assess(s,r,m,N,s['price'])[0]['accepted'])
     def test_weak(self):
         s,r,m=sample(weak=True)
         self.assertEqual(assess(s,r,m,N,s['price'])[0]['reason'],'weak_move')

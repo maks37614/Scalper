@@ -56,6 +56,14 @@ class Tests(unittest.TestCase):
             self.assertAlmostEqual(net_return(p,p['target']*(1-sign*.0005),.0006),.003)
             self.assertAlmostEqual(p['arrival_stop_risk'],101*2*.003)
             self.assertEqual(p['strategy'],'reverse_exec_net30_30_adaptive')
+    def test_forward_quality_rebases_executed_entry(self):
+        for sign in (1,-1):
+            p=dict(sign=sign,entry=100.,stop=100*(1-sign*.003),target=100*(1+sign*.009),planned_risk=2.5,strategy='quality_exec_adaptive',quality_version=1,base_strategy='adaptive')
+            r=apply_entry(p,dict(price=101.,filled_qty=2.,partial=False),.0006,.0005,2.5,1000)
+            self.assertAlmostEqual(r['stop'],101*(1-sign*.003))
+            self.assertAlmostEqual(r['target'],101*(1+sign*.009))
+            self.assertEqual(r['sign'],sign);self.assertEqual(r['strategy'],'quality_exec_adaptive')
+            self.assertAlmostEqual(r['entry_delta_bps'],sign*100)
     def test_missing_rules(self):
         self.assertIsNone(RuleCache().get('binance','TESTUSDT'))
 if __name__=='__main__':unittest.main()

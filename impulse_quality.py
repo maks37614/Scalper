@@ -24,7 +24,7 @@ def volatility(rows,end):
 def window(rows,end,n,sign,micro=False,offset=0):
     end-=offset
     part=[r for r in rows if end-n<=r[0]<end]
-    if len(part)<max(1,(n+1)//2) or part[-1][0]!=end-1:return None
+    if len(part)<max(1,(n+1)//2) or part[-1][0]<end-(2 if micro else 1):return None
     b,s,c=(3,4,5) if micro else (5,6,7)
     usd=sum(r[b]+r[s] for r in part)
     if usd<=0:return None
@@ -88,7 +88,7 @@ def entry_gate(signal,q,now,position,fee,slip,book):
     if not isinstance(quality,dict) or quality.get('version')!=VERSION or quality.get('accepted') is not True:return reject('quality_bad_evidence')
     progress=quality.get('progress_pct')
     if type(progress) not in (int,float) or not math.isfinite(progress) or progress<=0:return reject('quality_bad_evidence')
-    if not 0<=now-quality.get('at',0)<=1500:return reject('quality_bad_evidence')
+    if type(quality.get('at')) is not int or not 0<=now-quality['at']<=1500:return reject('quality_bad_evidence')
     sign=position['sign'];mid=(q[1]+q[2])/2
     drift=sign*10000*(mid/signal['price']-1)
     evidence['drift_bps']=drift
@@ -97,8 +97,9 @@ def entry_gate(signal,q,now,position,fee,slip,book):
     evidence['book']=ctx
     if ctx.get('book_status')!='sampled':return reject('quality_book_missing')
     if ctx.get('label')=='quote_reversal':return reject('quality_quote_reversal')
-    recent=(quality.get('windows') or {}).get('500') or {}
-    aggressive=recent.get('usd',0)*(1+recent.get('delta',0)/100)/2
+    windows=quality.get('windows');recent=windows.get('500') if isinstance(windows,dict) else None
+    if not isinstance(recent,dict) or not all(type(recent.get(k)) in (int,float) and math.isfinite(recent[k]) for k in ('usd','delta')) or recent['usd']<=0 or not -100<=recent['delta']<=100:return reject('quality_bad_evidence')
+    aggressive=recent['usd']*(1+recent['delta']/100)/2
     if ctx.get('label')=='stall_with_wall' or (ctx.get('label')=='opposing_wall' and ctx.get('wall_usd',0)>=2*aggressive):
         return reject('quality_opposing_wall')
     cost=potential(sign,position['entry'],q,fee,slip,position=position,book=book)

@@ -291,6 +291,7 @@ def render():
         metrics.extend([('Binance: підписано / каталог',str(source.get('binance_subscribed','—'))+' / '+str(source.get('binance_catalog','—'))),('Bybit: підписано / каталог',str(source.get('bybit_subscribed','—'))+' / '+str(source.get('bybit_catalog','—'))),('Binance: угоди за 60с',source.get('binance_fresh','—')),('Bybit: угоди за 60с',source.get('bybit_fresh','—')),('Виявлено з запуску',source.get('detected','—')),('Мікроімпульси','Увімкнено' if source.get('micro_enabled')==1 else 'Вимкнено' if source.get('micro_enabled')==0 else '—'),('Мікро 100 / 250 / 500 мс',' / '.join(str(source.get(k,'—')) for k in ('micro_100','micro_250','micro_500'))),('Маршрут останнього сигналу',newest.get('scanner_route','—')),('Поза чергою кандидатів зараз',source.get('overflow','—')),('Перепідключення сканера',source.get('reconnects','—')),('Помилки каталогу',source.get('catalog_errors','—')),('Прострочені угоди потоку',source.get('stale_events','—'))])
         metrics.append(('Режим стратегії',runtime.get('strategy','—')))
         if runtime.get('quality'):
+            metrics.append(('Reverse','Вимкнено'))
             metrics.append(('Фільтр якості: відсіяно сканером',source.get('quality_rejected','—')))
             for reason,n in sorted((source.get('quality_reasons') or {}).items()):
                 if n:metrics.append(('Фільтр: '+reason,n))

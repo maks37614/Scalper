@@ -137,7 +137,9 @@ class Tape:
             if self.quality:
                 quality,vol=assess_quality(candidate,self.rows,self.micro.rows,at,price)
                 if not quality['accepted']:
-                    self.quality_rejection=quality['reason'];return None
+                    self.quality_rejection=quality['reason']
+                    # Retry only after a short bounded pause instead of blocking a fresh impulse for 15s.
+                    self.last_signal=now-14500;return None
                 candidate.update(quality=quality,volatility=vol,scanner_rank=quality['rank'])
         return candidate
 
@@ -247,6 +249,9 @@ class Scanner:
                             if tape.quality_rejection:
                                 self.quality_rejected[tape.quality_rejection]+=1
                                 self.candidates.pop(key,None);self.changed.set()
+                            prior=self.candidates.get(key)
+                            if QUALITY and prior and at>=prior['signal_at'] and (1 if prior['direction']=='up' else -1)*(price/prior['price']-1)<-.0004:
+                                self.candidates.pop(key,None);self.quality_rejected['retracing']+=1;self.changed.set()
                             if candidate:
                                 self.detected+=1
                                 if 'micro_window' in candidate:self.micro_counts[candidate['micro_window']['window_ms']]+=1
