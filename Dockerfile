@@ -1,7 +1,7 @@
 FROM python:3.13-slim AS runtime
 WORKDIR /app
 RUN pip install --no-cache-dir websockets==16.0
-COPY trader.py report.py dashboard.py warm_quotes.py strategy.py trade_flow.py depth_book.py liquidity.py market_audit.py entry_audit.py shadow.py replay_capture.py replay_report.py performance.py signal_diagnostics.py health.py quote_entry.py recovery.py risk_shadow.py polling.py impulse_entry.py position_audit.py trade_view.py exit_quality.py trail_replay.py trail_report.py market_scanner.py /app/
+COPY trader.py report.py dashboard.py warm_quotes.py strategy.py trade_flow.py depth_book.py liquidity.py market_audit.py entry_audit.py shadow.py replay_capture.py replay_report.py performance.py signal_diagnostics.py health.py quote_entry.py recovery.py risk_shadow.py polling.py impulse_entry.py position_audit.py trade_view.py exit_quality.py trail_replay.py trail_report.py market_scanner.py fast_impulse.py /app/
 RUN mkdir -p /data /signals && chown 65532:65532 /data /signals
 USER 65532:65532
 CMD ["python","-u","trader.py"]

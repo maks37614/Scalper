@@ -11,6 +11,7 @@ from urllib.parse import urlencode
 from collections import deque
 from pathlib import Path
 from signal_diagnostics import first_seen
+from fast_impulse import shock_window,live_candidate
 from websockets.exceptions import WebSocketException
 import websockets
 
@@ -19,7 +20,6 @@ SYMBOL=re.compile(r'[A-Z0-9]{1,32}USDT\Z')
 CAP=2048
 SHARD=80
 MAX_SIGNALS=25
-TTL=2500
 MIN_PACE=50000
 MIN_ACCEL=3
 URLS={'binance':'wss://fstream.binance.com/market/ws','bybit':'wss://stream.bybit.com/v5/public/linear'}
@@ -114,7 +114,18 @@ class Tape:
         r[2]=price;r[3]=min(r[3],price);r[4]=max(r[4],price)
         r[5 if sign==1 else 6]+=usd;r[7]+=1;r[8]=at
         while self.rows and self.rows[0][0]<second-60:self.rows.popleft()
+        if candidate is None and now-self.last_signal>=15000:
+            w=shock_window(r,self.rows[-2] if len(self.rows)>1 else None,at)
+            if w is not None:
+                candidate=self.make_signal(w,at,now,exchange,symbol,price,'shock_1s')
+                candidate['shock_window']=w
         return candidate
+
+    def make_signal(self,w,at,now,exchange,symbol,price,route):
+        direction='up' if w['movePct']>0 else 'down'
+        rank=min(1000.,abs(w['movePct'])*100)+min(100.,w['usd']/1000)+abs(w['deltaPct'])/10
+        self.last_signal=now
+        return dict(exchange=exchange,symbol=symbol,direction=direction,signal_at=at,decision_at=now,price=price,scanner_rank=round(rank,4),scanner_route=route,source='independent_market_v1')
 
     @staticmethod
     def window(rows):
@@ -130,24 +141,15 @@ class Tape:
         recent=[r for r in rows if r[0]>=end-5]
         fifteen=[r for r in rows if r[0]>=end-15]
         prior=[r for r in rows if r[0]<end-15]
-        five=self.window(recent);one=self.window([last])
-        # Include a price jump across the second boundary when adjacent data exists.
-        if len(rows)>1 and rows[-2][0]==end-2:
-            one['movePct']=100*(last[2]/rows[-2][2]-1) if abs(last[2]/rows[-2][2]-1)>abs(one['movePct'])/100 else one['movePct']
-        # A large move does not fail simply because it is large.
-        shock=abs(one['movePct'])>=.5 and one['usd']>=5000 and one['events']>=3 and abs(one['deltaPct'])>=20 and one['movePct']*one['deltaPct']>0
+        five=self.window(recent)
         normal=False;accel=None;long=None
         if len(recent)>=3 and len(fifteen)>=6 and len(prior)>=12 and end*1000-self.started>=59000:
             long=self.window(fifteen)
             base=max(5000.,sum(r[5]+r[6] for r in prior)*60/45)
             accel=five['usd']*12/base
             normal=(abs(five['movePct'])>=.12 and abs(five['deltaPct'])>=25 and abs(long['deltaPct'])>=15 and five['movePct']*five['deltaPct']>0 and five['deltaPct']*long['deltaPct']>0 and five['usd']*12>=MIN_PACE and accel>=MIN_ACCEL and five['events']>=5)
-        if not shock and not normal:return None
-        w=one if shock else five
-        direction='up' if w['movePct']>0 else 'down'
-        # Rank only contemporaneous candidates; not a probability of profit.
-        rank=min(1000.,abs(w['movePct'])*100)+min(100.,w['usd']/1000)+abs(w['deltaPct'])/10
-        result=dict(exchange=exchange,symbol=symbol,direction=direction,signal_at=at,decision_at=now,price=last[2],scanner_rank=round(rank,4),scanner_route='shock_1s' if shock else 'flow_5s',source='independent_market_v1')
+        if not normal:return None
+        result=self.make_signal(five,at,now,exchange,symbol,last[2],'flow_5s')
         if long is not None:
             result['flow_windows']={'5':five,'15':long,'60':self.window(rows)}
         # Same non-overlapping completed 5s ranges as the adaptive stop expects.
@@ -159,7 +161,6 @@ class Tape:
             ranges.sort()
             value=dict(baselineWindows=len(ranges),medianRangePct=ranges[math.ceil(len(ranges)*.5)-1],p90RangePct=ranges[math.ceil(len(ranges)*.9)-1],recentRangePct=100*(max(r[4] for r in recent)/min(r[3] for r in recent)-1))
             if all(0<=v<=100 for k,v in value.items() if k!='baselineWindows'):result['volatility']=value
-        self.last_signal=now
         return result
 
 def publish(path,signals,status,meta,previous_seen=None):
@@ -204,10 +205,15 @@ class Scanner:
                         if not ack:continue
                         now=NOW()
                         for s,at,price,usd,sign,event in trade_rows(exchange,msg,allowed):
-                            if not 0<=now-at<=1500:
-                                self.stale_events+=1;continue
-                            self.shards[scope]=(len(symbols),now)
                             key=(exchange,s)
+                            if not 0<=now-at<=1500:
+                                self.stale_events+=1
+                                # A newer skipped trade breaks continuity; do not keep its candidate.
+                                tape=self.tapes.get(key)
+                                if tape is not None and at>tape.last_at:
+                                    self.tapes.pop(key,None);self.candidates.pop(key,None)
+                                continue
+                            self.shards[scope]=(len(symbols),now)
                             tape=self.tapes.get(key)
                             if tape is None:tape=self.tapes[key]=Tape()
                             candidate=tape.push(at,price,usd,sign,event,now,exchange,s)
@@ -252,7 +258,7 @@ class Scanner:
 
     def snapshot(self,now):
         for k,s in list(self.candidates.items()):
-            if not 0<=now-s['decision_at']<=TTL:self.candidates.pop(k,None)
+            if not live_candidate(s,now):self.candidates.pop(k,None)
         ordered=sorted(self.candidates.values(),key=lambda s:(s['scanner_rank'],s['decision_at']),reverse=True)
         signals=ordered[:MAX_SIGNALS]
         meta=dict(kind='independent_market_v1',detected=self.detected,overflow=max(0,len(ordered)-MAX_SIGNALS),reconnects=self.reconnects,catalog_errors=self.catalog_errors,stale_events=self.stale_events,exported=len(signals))

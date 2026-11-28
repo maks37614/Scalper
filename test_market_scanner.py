@@ -12,9 +12,11 @@ class Tests(unittest.TestCase):
         self.assertEqual(list(trade_rows('bybit',msg,{'WLFIUSDT'})),[])
     def shock(self,sign):
         tape=Tape();prices=(100,100+sign*2,100+sign*8)
-        for i,p in enumerate(prices):
+        for i,p in enumerate(prices[:2]):
             self.assertIsNone(tape.push(N+i*100,p,3000,sign,i+1,N+i*100,'binance','WLFIUSDT'))
-        return tape.push(N+1000,prices[-1],1000,sign,4,N+1000,'binance','WLFIUSDT')
+        result=tape.push(N+200,prices[-1],3000,sign,3,N+200,'binance','WLFIUSDT')
+        self.assertIsNone(tape.push(N+1000,prices[-1],1000,sign,4,N+1000,'binance','WLFIUSDT'))
+        return result
     def test_extreme_both_directions(self):
         for sign in (1,-1):
             s=self.shock(sign)
@@ -24,8 +26,8 @@ class Tests(unittest.TestCase):
     def test_boundary_jump(self):
         t=Tape()
         t.push(N,100,3000,1,1,N,'binance','XUSDT')
-        for i in range(3):t.push(N+1000+i*100,101,3000,1,2+i,N+1000+i*100,'binance','XUSDT')
-        s=t.push(N+2000,101,1000,1,5,N+2000,'binance','XUSDT')
+        for i in range(3):t.push(N+400+i*100,100,3000,1,2+i,N+400+i*100,'binance','XUSDT')
+        for i in range(3):s=t.push(N+1000+i*100,101,3000,1,5+i,N+1000+i*100,'binance','XUSDT')
         self.assertEqual(s['scanner_route'],'shock_1s')
     def test_no_signal_on_stale_or_duplicate(self):
         t=Tape();t.push(N,100,3000,1,1,N,'binance','XUSDT')
@@ -42,7 +44,7 @@ class Tests(unittest.TestCase):
             s.candidates['binance',str(i)]=dict(exchange='binance',symbol=str(i),signal_at=N,decision_at=N,scanner_rank=i)
         rows,status,meta=s.snapshot(N)
         self.assertEqual((status,len(rows),meta['overflow'],rows[0]['scanner_rank']),('ok',25,5,29))
-        self.assertEqual(s.snapshot(N+2501)[0],[])
+        self.assertEqual(s.snapshot(N+1001)[0],[])
     def test_disconnected_shard(self):
         s=Scanner();s.candidates['binance','XUSDT']=dict(decision_at=N,scanner_rank=1)
         s.clear('binance',['XUSDT'])

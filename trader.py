@@ -16,6 +16,7 @@ from recovery import init as init_recovery, state as recovery_state
 from risk_shadow import RiskShadow
 from polling import SnapshotCache, IdleGate
 from position_audit import PositionAudit
+from fast_impulse import live_candidate,DECISION_TTL
 
 NOW=lambda:int(time.time()*1000)
 SIGNALS=Path(os.getenv('SIGNALS_FILE','/signals/signals.json'))
@@ -46,7 +47,7 @@ def signal_shape(s):
     return isinstance(s,dict) and s.get('exchange') in ('binance','bybit') and s.get('direction') in ('up','down') and isinstance(s.get('symbol'),str) and bool(re.fullmatch(r'[A-Z0-9]{1,32}USDT',s['symbol'])) and pos(s.get('price')) and type(s.get('signal_at')) is int and type(s.get('decision_at')) is int and 0<s['signal_at']<=s['decision_at']<=9999999999999
 
 def eligible(s,now):
-    return signal_shape(s) and fresh(s['decision_at'],now,1000) and fresh(s['signal_at'],now,2500)
+    return signal_shape(s) and live_candidate(s,now)
 
 def ident(s): return f"{s['exchange']}:{s['symbol']}:{s['direction']}:{s['signal_at']}"
 
@@ -256,7 +257,7 @@ async def session(s,ledger,pool=None):
     route='cold';book=DepthBook(exchange,symbol) if DEPTH else None;depth_evidence=None;liquidity=None;impulse=None;opposing=None;support=None;shadow=None;risk_shadow=None;capture=None;position_audit=None;capture_end='observation_end'
     def quote_from(msg):return book.update(msg) if book is not None else parse_quote(exchange,symbol,msg)
     try:
-        remaining=(s['decision_at']+1000-NOW())/1000
+        remaining=(s['decision_at']+DECISION_TTL-NOW())/1000
         if remaining<=0:
             ledger.record(s,'signal_expired');return
         async with asyncio.timeout(min(1,remaining)):
