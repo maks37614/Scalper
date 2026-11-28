@@ -1,0 +1,32 @@
+"""Public bridge metadata; no account identity, settings, or credentials."""
+REASONS=('invalid_row','not_impulse','not_observed','not_futures','unsupported_market','invalid_symbol','invalid_time_or_price')
+
+def key(s):
+    return f"{s['exchange']}:{s['symbol']}:{s['direction']}:{s['signal_at']}"
+
+def valid_time(value):
+    return type(value) is int and 0<value<=9999999999999
+
+def first_seen(signals,previous,now):
+    return {key(s):previous.get(key(s),now) for s in signals}
+
+def sanitize_source(raw):
+    if not isinstance(raw,dict):return {}
+    out={}
+    for k in ('mtime_ms','read_at','latest_event_at'):
+        if valid_time(raw.get(k)):out[k]=raw[k]
+    for k in ('history_total','exported'):
+        v=raw.get(k)
+        if type(v) is int and 0<=v<=100000:out[k]=v
+    exclusions=raw.get('excluded')
+    if isinstance(exclusions,dict):
+        out['excluded']={k:v for k,v in exclusions.items() if k in REASONS and type(v) is int and 0<=v<=25}
+    return out
+
+def timings(s,seen,now):
+    activity=s['signal_at'];decision=s['decision_at']
+    if not all(valid_time(v) for v in (activity,decision,now)) or not activity<=decision<=now:return None
+    bridge=seen.get(key(s)) if isinstance(seen,dict) else None
+    bridge=bridge if valid_time(bridge) and decision<=bridge<=now else None
+    return dict(activity_ms=decision-activity,bridge_ms=bridge-decision if bridge is not None else None,
+                reader_ms=now-bridge if bridge is not None else None,total_ms=now-decision)

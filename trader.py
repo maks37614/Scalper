@@ -10,6 +10,7 @@ from market_audit import Vacuum, ImpulseAudit
 from entry_audit import assess
 from shadow import Shadow, VARIANTS
 from replay_capture import Capture
+from signal_diagnostics import sanitize_source, timings, key as signal_key, valid_time
 
 NOW=lambda:int(time.time()*1000)
 SIGNALS=Path(os.getenv('SIGNALS_FILE','/signals/signals.json'))
@@ -125,6 +126,8 @@ class Ledger:
             self.db.execute('CREATE TABLE IF NOT EXISTS depth_metrics(id TEXT PRIMARY KEY, evidence TEXT NOT NULL)')
             self.db.execute('CREATE TABLE IF NOT EXISTS entry_metrics(id TEXT PRIMARY KEY, at INTEGER NOT NULL, evidence TEXT NOT NULL)')
             self.db.execute('CREATE INDEX IF NOT EXISTS entry_metrics_at_idx ON entry_metrics(at)')
+            self.db.execute('CREATE TABLE IF NOT EXISTS signal_latency(id TEXT PRIMARY KEY, at INTEGER NOT NULL, activity_ms INTEGER, bridge_ms INTEGER, reader_ms INTEGER, total_ms INTEGER)')
+            self.db.execute('CREATE INDEX IF NOT EXISTS signal_latency_at_idx ON signal_latency(at)')
             self.db.execute('CREATE TABLE IF NOT EXISTS shadow_results(id TEXT NOT NULL, variant TEXT NOT NULL, at INTEGER NOT NULL, reason TEXT, net REAL, exit REAL, hold_ms INTEGER, PRIMARY KEY(id,variant))')
             self.db.execute('CREATE INDEX IF NOT EXISTS shadow_at_idx ON shadow_results(at)')
             self.db.execute('CREATE TABLE IF NOT EXISTS replay_records(id TEXT PRIMARY KEY, at INTEGER NOT NULL, frames INTEGER NOT NULL, truncated INTEGER NOT NULL, payload BLOB NOT NULL)')
@@ -143,10 +146,13 @@ class Ledger:
                 self._record(s,reason,closed or now)
             self.db.execute("UPDATE observations SET reason='interrupted_before_attempt' WHERE reason='available'")
             self.db.execute("UPDATE outcomes SET outcome='interrupted_attempt' WHERE outcome='attempt'")
-    def observe(self,s,now,reason):
+    def observe(self,s,now,reason,seen=None):
         with self.db:
-            self.db.execute('INSERT OR IGNORE INTO observations VALUES (?,?,?,?)',(ident(s),now,now-s['decision_at'],reason))
+            inserted=self.db.execute('INSERT OR IGNORE INTO observations VALUES (?,?,?,?)',(ident(s),now,now-s['decision_at'],reason)).rowcount
+            sample=timings(s,seen,now) if inserted else None
+            if sample is not None:self.db.execute('INSERT OR IGNORE INTO signal_latency VALUES (?,?,?,?,?,?)',(ident(s),now,sample['activity_ms'],sample['bridge_ms'],sample['reader_ms'],sample['total_ms']))
             self.db.execute('DELETE FROM observations WHERE at<?',(now-7*86400000,))
+            self.db.execute('DELETE FROM signal_latency WHERE at<?',(now-7*86400000,))
     def observed_outcome(self,s,reason):
         with self.db: self.db.execute('UPDATE observations SET reason=? WHERE id=?',(reason,ident(s)))
     def missed_if_available(self,s,reason):
@@ -365,18 +371,26 @@ async def session(s,ledger,pool=None):
             try:await ws.close()
             except Exception:pass
 
-def read_signals(now):
+def read_snapshot(now):
     try:
-        if SIGNALS.stat().st_size>65536: raise ValueError('oversize')
-        with SIGNALS.open() as fh: data=json.load(fh)
-        if not isinstance(data,dict) or not isinstance(data.get('signals'),list): raise ValueError('invalid signals')
-        now=NOW() # atomic snapshot may have been published during the read
-        at=data.get('bridge_at')
-        status=data.get('bridge_status','unknown')
-        if not fresh(at,now,3000): return [],'bridge_stale',at if type(at) is int else None
-        if status!='ok':return [],status if status in ('starting','account_selection_required','account_disabled_or_missing','source_error') else 'bridge_unknown',at
-        return [s for s in data['signals'][:25] if signal_shape(s)],status,at
-    except (OSError,ValueError,AttributeError,TypeError):return [],'bridge_unavailable',None
+        with SIGNALS.open('rb') as fh:
+            raw=fh.read(65537)
+        if len(raw)>65536:raise ValueError('oversize')
+        data=json.loads(raw)
+        if not isinstance(data,dict) or not isinstance(data.get('signals'),list):raise ValueError('invalid signals')
+        now=NOW()
+        at=data.get('bridge_at');status=data.get('bridge_status','unknown')
+        if not fresh(at,now,3000):return [],'bridge_stale',at if valid_time(at) else None,{},{}
+        meta=sanitize_source(data.get('source'))
+        if status!='ok':return [],status if status in ('starting','account_selection_required','account_disabled_or_missing','source_error') else 'bridge_unknown',at,meta,{}
+        signals=[s for s in data['signals'][:25] if signal_shape(s)]
+        raw_seen=data.get('first_seen')
+        seen={signal_key(s):raw_seen[signal_key(s)] for s in signals if isinstance(raw_seen,dict) and valid_time(raw_seen.get(signal_key(s)))}
+        return signals,status,at,meta,seen
+    except (OSError,ValueError,AttributeError,TypeError):return [],'bridge_unavailable',None,{},{}
+
+def read_signals(now):
+    return read_snapshot(now)[:3]
 
 async def main():
     if STRATEGY not in MODES:raise ValueError('SCALPER_STRATEGY must be fixed or adaptive')
@@ -394,7 +408,7 @@ async def main():
         while not stop.is_set():
             if task is not None and task.done():
                 task.result();task=None
-            signals,bridge_status,bridge_at=read_signals(NOW());now=NOW()
+            signals,bridge_status,bridge_at,source_meta,bridge_seen=read_snapshot(NOW());now=NOW()
             valid=sorted((s for s in signals if eligible(s,now)),key=lambda s:s['decision_at'],reverse=True)
             newest=max(signals,key=lambda s:s['decision_at'],default=None)
             block='session_busy' if task is not None else ledger.block_reason(now)
@@ -407,7 +421,7 @@ async def main():
                 for s in signals:
                     if ident(s) not in seen:
                         reason='expired_before_entry' if not eligible(s,now) else block or 'available'
-                        ledger.observe(s,now,reason)
+                        ledger.observe(s,now,reason,bridge_seen)
                 seen=keys
                 for s in valid:
                     if ident(s) not in pending: pending[ident(s)]=s
@@ -416,7 +430,7 @@ async def main():
                     ledger.missed_if_available(s,'expired_without_attempt' if bridge_status=='ok' else 'bridge_unavailable')
                     pending.pop(key,None)
             if time.monotonic()-last_diag>=2 or bridge_status!=last_bridge:
-                ledger.diagnostics(at=now,strategy=STRATEGY,depth=DEPTH,shadow=SHADOW,replay=REPLAY,flow_exit=FLOW_EXIT and STRATEGY=='adaptive',bridge_status=bridge_status,bridge_at=bridge_at,history_count=len(signals),fresh_count=len(valid),newest=newest,can_trade=not block and bridge_status=='ok',block_reason=block,quote_ready=pool.ready())
+                ledger.diagnostics(at=now,strategy=STRATEGY,depth=DEPTH,shadow=SHADOW,replay=REPLAY,flow_exit=FLOW_EXIT and STRATEGY=='adaptive',bridge_status=bridge_status,bridge_at=bridge_at,source=source_meta,history_count=len(signals),fresh_count=len(valid),newest=newest,can_trade=not block and bridge_status=='ok',block_reason=block,quote_ready=pool.ready())
                 last_diag=time.monotonic()
                 if bridge_status!=last_bridge:log('bridge',status=bridge_status);last_bridge=bridge_status
             if time.monotonic()-last_status>=60:

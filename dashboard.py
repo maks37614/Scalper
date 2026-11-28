@@ -53,6 +53,12 @@ def read_stats():
             depths={r['id']:json.loads(r['evidence']) for r in conn.execute('SELECT * FROM depth_metrics WHERE id IN (SELECT id FROM trades ORDER BY opened DESC LIMIT 50)')}
             for row in rows:row['depth']=depths.get(row['id'],{})
         except sqlite3.OperationalError:pass
+        stats['latency']=[]
+        try:
+            for column,label in (('activity_ms','Hunter: активність → рішення'),('bridge_ms','Рішення → перше читання Bridge'),('reader_ms','Bridge → Scalper'),('total_ms','Рішення → Scalper')):
+                row=conn.execute(f'SELECT count({column}),avg({column}),max({column}) FROM signal_latency WHERE at>=?',(int(time.time()*1000)-7*86400000,)).fetchone()
+                stats['latency'].append((label,*row))
+        except sqlite3.OperationalError:pass
         stats['replay']=None
         try:stats['replay']=dict(conn.execute('SELECT count(*) AS n,coalesce(sum(frames),0) AS frames,coalesce(sum(truncated),0) AS truncated,coalesce(sum(length(payload)),0) AS bytes FROM replay_records WHERE at>=?',(int(time.time()*1000)-7*86400000,)).fetchone())
         except sqlite3.OperationalError:pass
@@ -114,6 +120,8 @@ def render():
         metrics.extend([('Max Drawdown USDT',number(perf['max_dd_usd'])),('Max Drawdown %',number(perf['max_dd_pct'])),('Expectancy USDT / угода',number(perf['expectancy'],4)),('Середній виграш USDT',number(perf['avg_win'])),('Середній збиток USDT',number(perf['avg_loss'])),('Payoff Ratio',number(perf['payoff'])),('Нульові результати',perf['flat']),('Збитки після витрат',perf['cost_losses'])])
         runtime=s['runtime']; now=int(time.time()*1000); heartbeat=runtime.get('at',0); newest=runtime.get('newest') or {}
         metrics.extend([('Стан бота','Активний' if 0<=now-heartbeat<=6000 else 'Немає свіжих даних'),('Hunter Bridge',runtime.get('bridge_status','—')),('Сигналів в історії',runtime.get('history_count','—')),('Свіжі на момент перевірки',runtime.get('fresh_count','—')),('Останній сигнал',newest.get('symbol','—')),('Час рішення UTC',timestamp(newest.get('decision_at'))),('Спроби за 7 днів',sum(x['n'] for x in s['outcomes']))])
+        source=runtime.get('source',{})
+        metrics.extend([('Записів Hunter до фільтра',source.get('history_total','—')),('Передано Bridge',source.get('exported','—')),('Останній запис Hunter UTC',timestamp(source.get('latest_event_at'))),('Оновлення файлу Hunter UTC',timestamp(source.get('mtime_ms')))])
         metrics.append(('Режим стратегії',runtime.get('strategy','—')))
         metrics.append(('Вихід за потоком','Увімкнено' if runtime.get('flow_exit') else 'Вимкнено'))
         metrics.append(('Модель виконання','Depth' if runtime.get('depth') else 'BBO'))
@@ -142,6 +150,9 @@ def render():
         table += '<h2>Збиткові угоди за причиною виходу</h2><p>Групування за фактичним тригером виходу, не доведена причина руху ринку. Збитки після витрат: не від’ємний PnL за модельними цінами входу/виходу до відрахувань, але від’ємний чистий PnL.</p>'
         table += audit_table(('Тригер','Збиткові угоди','Сумарний PnL USDT'),[(k,v['count'],number(v['net'])) for k,v in sorted(perf['loss_reasons'].items())])
         table += '<p>Сумарний PnL угод, що стали збитковими після витрат: '+esc(number(perf['cost_loss_net']))+' USDT.</p>'
+        table += '<h2>Діагностика передачі Hunter (7 днів)</h2><p>Історія Hunter обмежена правилами сповіщень і 25 записами. Вік файлу не доводить зупинку Hunter. Час Bridge — перше спостереження поточного процесу, не точний момент запису або надсилання. Старі записи при початковому запуску не враховуються.</p>'
+        table += audit_table(('Етап','Вимірів','Сер. мс','Макс. мс'),[(label,n,number(mean,1),maximum if maximum is not None else '—') for label,n,mean,maximum in s['latency']])
+        table += '<p>Відсіяно з доступної історії: '+esc(' · '.join(str(k)+': '+str(v) for k,v in source.get('excluded',{}).items()) or '—')+'</p>'
         table += '<h2>Якість входу за 7 днів</h2><p>Лише спостережені демоугоди; групи не є контрольованим A/B тестом. Невизначені виходи не враховуються в середньому PnL.</p>'
         table += audit_table(('Стратегія','Модель','Вихід за потоком','Вік рішення мс','Угоди','Відомий PnL','Сер. PnL USDT','Win rate %','Сер. відхилення bps'),[(r['strategy'],r['fill_model'],r['flow_exit'],r['age_band'],r['n'],r['resolved'],number(r['mean_net']),number(100*r['wins']/r['resolved']) if r['resolved'] else '—',number(r['drift'])) for r in s['entry_groups']])
         table += '<h2>Відхилені входи з отриманою ціною (7 днів)</h2>'
