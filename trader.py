@@ -437,7 +437,7 @@ async def main():
     try:ledger=Ledger(DB)
     except BaseException:
         os.close(lock);raise
-    pool=WarmPool();pool.start();task=None
+    pool=WarmPool(DEPTH);pool.start();task=None
     stop=asyncio.Event()
     loop=asyncio.get_running_loop()
     for sig in (signal.SIGTERM,signal.SIGINT):loop.add_signal_handler(sig,stop.set)
@@ -448,6 +448,7 @@ async def main():
             if task is not None and task.done():
                 task.result();task=None
             signals,bridge_status,bridge_at,source_meta,bridge_seen=read_snapshot(NOW());now=NOW()
+            pool.update_hot(source_meta.get('binance_hot_hint') if bridge_status=='ok' else None)
             valid=sorted((s for s in signals if eligible(s,now)),key=lambda s:(s.get('scanner_rank',0) if pos(s.get('scanner_rank')) else 0,s['decision_at']),reverse=True)
             newest=max(signals,key=lambda s:s['decision_at'],default=None)
             block=idle_gate.get(ledger,now,time.monotonic(),bool(valid),task is not None)

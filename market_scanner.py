@@ -186,10 +186,13 @@ def publish(path,signals,status,meta,previous_seen=None):
         if os.path.exists(name):os.unlink(name)
     return seen
 
+from hot_quote import select_hint
+
 class Scanner:
     def __init__(self):
         self.catalogs={};self.shards={};self.tapes={};self.candidates={}
         self.changed=asyncio.Event()
+        self.hint=None;self.hint_at=0
         self.detected=0;self.micro_counts={100:0,250:0,500:0};self.stale_events=0;self.reconnects=0;self.catalog_errors=0
 
     def clear(self,exchange,symbols):
@@ -284,6 +287,9 @@ class Scanner:
             meta[e+'_catalog']=self.catalogs.get(e,0)
             meta[e+'_subscribed']=sum(n for (exchange,_),(n,at) in self.shards.items() if exchange==e and 0<=now-at<=15000)
             meta[e+'_fresh']=sum(1 for (exchange,_),t in self.tapes.items() if exchange==e and 0<=now-t.last_at<=60000)
+        if now-self.hint_at>=800:
+            self.hint=select_hint(self.tapes,now);self.hint_at=now
+        if self.hint is not None:meta['binance_hot_hint']=self.hint
         status='ok' if any(meta[e+'_subscribed'] for e in URLS) else 'starting'
         return signals if status=='ok' else [],status,meta
 

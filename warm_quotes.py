@@ -4,6 +4,7 @@ import json
 import time
 import websockets
 from websockets.protocol import State
+from hot_quote import HotQuote
 
 URLS = {'binance':'wss://fstream.binance.com/public/ws',
         'bybit':'wss://stream.bybit.com/v5/public/linear'}
@@ -18,7 +19,8 @@ async def connect(url, timeout=3):
                                     max_size=65536,max_queue=16,ping_interval=15,ping_timeout=10)
 
 class WarmPool:
-    def __init__(self):
+    def __init__(self,depth=False):
+        self.hot=HotQuote(connect,depth)
         self.slots = {}
         self.tasks = []
         self.wake = {e:asyncio.Event() for e in URLS}
@@ -26,6 +28,9 @@ class WarmPool:
         self.tasks = [asyncio.create_task(self.maintain(e)) for e in URLS]
     def ready(self):
         return {e:e in self.slots and self.slots[e].state is State.OPEN for e in URLS}
+    def update_hot(self,symbol):self.hot.update(symbol)
+    async def take_hot(self,e,symbol):
+        return await self.hot.take(symbol) if e=='binance' else None
     def take(self,e):
         ws=self.slots.get(e)
         if ws is not None and ws.state is State.OPEN:
@@ -68,5 +73,6 @@ class WarmPool:
                     except Exception: pass
             await asyncio.sleep(delay)
     async def stop(self):
+        await self.hot.stop()
         for task in self.tasks:task.cancel()
         await asyncio.gather(*self.tasks,return_exceptions=True)

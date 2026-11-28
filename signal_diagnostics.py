@@ -1,4 +1,5 @@
 """Public bridge metadata; no account identity, settings, or credentials."""
+import re
 REASONS=('invalid_row','not_impulse','not_observed','not_futures','unsupported_market','invalid_symbol','invalid_time_or_price')
 
 def key(s):
@@ -20,6 +21,8 @@ def sanitize_source(raw):
         if type(v) is int and 0<=v<=100000:out[k]=v
     if raw.get('kind')=='independent_market_v1':
         out['kind']='independent_market_v1'
+        hint=raw.get('binance_hot_hint')
+        if isinstance(hint,str) and re.fullmatch(r'[A-Z0-9]{1,32}USDT',hint):out['binance_hot_hint']=hint
         for k in ('detected','overflow','reconnects','catalog_errors','stale_events','micro_enabled','micro_100','micro_250','micro_500','binance_catalog','binance_subscribed','binance_fresh','bybit_catalog','bybit_subscribed','bybit_fresh'):
             v=raw.get(k)
             if type(v) is int and 0<=v<=10**12:out[k]=v

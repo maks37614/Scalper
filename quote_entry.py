@@ -14,11 +14,13 @@ async def close_socket(ws,timeout=.3):
 async def acquire(exchange,symbol,pool,deadline,connector,subscription,parse,accept,depth=False,trace=None):
     trace={} if trace is None else trace
     started=time.monotonic()
-    warm=pool.take(exchange) if pool else None
-    trace['warm_available']=warm is not None
-    routes=('warm','cold') if warm is not None else ('cold',)
+    # Lease each route lazily, so an unused warm socket stays in its pool.
+    routes=('hot','warm','cold') if pool is not None and hasattr(pool,'take_hot') else ('warm','cold') if pool is not None else ('cold',)
     for route in routes:
-        ws=warm if route=='warm' else None
+        ws=await pool.take_hot(exchange,symbol) if route=='hot' else pool.take(exchange) if route=='warm' else None
+        if route=='hot':trace['hot_available']=ws is not None
+        if route=='warm':trace['warm_available']=ws is not None
+        if route!='cold' and ws is None:continue
         handed=False
         trace['route']=route
         route_started=time.monotonic()
@@ -27,7 +29,7 @@ async def acquire(exchange,symbol,pool,deadline,connector,subscription,parse,acc
             trace['phase']='deadline'
             if remaining<=0:raise TimeoutError('entry deadline')
             # A failed warm route must leave time for a direct connection.
-            budget=min(.25,remaining) if route=='warm' else remaining
+            budget=min(.18,remaining) if route=='hot' else min(.45 if exchange=='binance' else .25,remaining) if route=='warm' else remaining
             route_deadline=min(deadline,route_started+budget)
             async with asyncio.timeout_at(route_deadline):
                 if ws is None:
@@ -36,7 +38,7 @@ async def acquire(exchange,symbol,pool,deadline,connector,subscription,parse,acc
                     url=f'wss://fstream.binance.com/public/ws/{stream}' if exchange=='binance' else 'wss://stream.bybit.com/v5/public/linear'
                     ws=await connector(url,max(0.,route_deadline-time.monotonic()))
                     trace['connect_ms']=round((time.monotonic()-route_started)*1000,2)
-                if route=='warm' or exchange=='bybit':
+                if route=='warm' or route=='cold' and exchange=='bybit':
                     trace['phase']='subscribe'
                     await ws.send(json.dumps(subscription(exchange,symbol,depth)))
                 trace['phase']='quote'
@@ -52,8 +54,8 @@ async def acquire(exchange,symbol,pool,deadline,connector,subscription,parse,acc
         except Exception as exc:
             trace['error']=type(exc).__name__
             if route=='cold':raise
-            trace['warm_failure_phase']=trace['phase']
-            trace['warm_failure_ms']=round((time.monotonic()-route_started)*1000,2)
+            trace[route+'_failure_phase']=trace['phase']
+            trace[route+'_failure_ms']=round((time.monotonic()-route_started)*1000,2)
         finally:
             if not handed:await close_socket(ws,min(.05,max(.001,deadline-time.monotonic())))
     raise TimeoutError('no entry quote')
