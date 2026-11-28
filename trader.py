@@ -503,7 +503,7 @@ async def main():
     stop=asyncio.Event()
     loop=asyncio.get_running_loop()
     for sig in (signal.SIGTERM,signal.SIGINT):loop.add_signal_handler(sig,stop.set)
-    log('startup',strategy=('reverse_exec_'+STRATEGY if EXECUTION else 'reverse_market_'+STRATEGY if REVERSE else STRATEGY),reverse=REVERSE,depth=DEPTH,shadow=SHADOW and not REVERSE,risk_shadow=RISK_SHADOW and not REVERSE,replay=REPLAY,flow_exit=FLOW_EXIT and STRATEGY=='adaptive' and not REVERSE,summary=ledger.summary());last_attempt=0.;last_status=0.;last_diag=0.;last_bridge=None
+    log('startup',strategy=('reverse_exec_30_30_'+STRATEGY if EXECUTION else 'reverse_market_30_30_'+STRATEGY if REVERSE else STRATEGY),reverse=REVERSE,depth=DEPTH,shadow=SHADOW and not REVERSE,risk_shadow=RISK_SHADOW and not REVERSE,replay=REPLAY,flow_exit=FLOW_EXIT and STRATEGY=='adaptive' and not REVERSE,summary=ledger.summary());last_attempt=0.;last_status=0.;last_diag=0.;last_bridge=None
     seen=set(); pending={}; initialized=False; idle_gate=IdleGate()
     try:
         while not stop.is_set():
@@ -534,7 +534,7 @@ async def main():
                     ledger.missed_if_available(s,'expired_without_attempt' if bridge_status=='ok' else 'bridge_unavailable')
                     pending.pop(key,None)
             if time.monotonic()-last_diag>=2 or bridge_status!=last_bridge:
-                ledger.diagnostics(at=now,strategy=('reverse_exec_'+STRATEGY if EXECUTION else 'reverse_market_'+STRATEGY if REVERSE else STRATEGY),reverse=REVERSE,depth=DEPTH,shadow=SHADOW and not REVERSE,risk_shadow=RISK_SHADOW and not REVERSE,replay=REPLAY,flow_exit=FLOW_EXIT and STRATEGY=='adaptive' and not REVERSE,bridge_status=bridge_status,bridge_at=bridge_at,source=source_meta,history_count=len(signals),fresh_count=len(valid),newest=newest,can_trade=not block and bridge_status=='ok',block_reason=block,quote_ready=pool.ready(),execution_rules=rules_ready,execution_enabled=EXECUTION,execution_fees=FEES if EXECUTION else {},execution_entry_delay_ms=ENTRY_DELAY if EXECUTION else None,execution_exit_delay_ms=EXIT_DELAY if EXECUTION else None)
+                ledger.diagnostics(at=now,strategy=('reverse_exec_30_30_'+STRATEGY if EXECUTION else 'reverse_market_30_30_'+STRATEGY if REVERSE else STRATEGY),reverse=REVERSE,depth=DEPTH,shadow=SHADOW and not REVERSE,risk_shadow=RISK_SHADOW and not REVERSE,replay=REPLAY,flow_exit=FLOW_EXIT and STRATEGY=='adaptive' and not REVERSE,bridge_status=bridge_status,bridge_at=bridge_at,source=source_meta,history_count=len(signals),fresh_count=len(valid),newest=newest,can_trade=not block and bridge_status=='ok',block_reason=block,quote_ready=pool.ready(),execution_rules=rules_ready,execution_enabled=EXECUTION,execution_fees=FEES if EXECUTION else {},execution_entry_delay_ms=ENTRY_DELAY if EXECUTION else None,execution_exit_delay_ms=EXIT_DELAY if EXECUTION else None)
                 last_diag=time.monotonic()
                 if bridge_status!=last_bridge:log('bridge',status=bridge_status);last_bridge=bridge_status
             if time.monotonic()-last_status>=60:

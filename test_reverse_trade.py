@@ -15,19 +15,23 @@ class Tests(unittest.TestCase):
             p=self.original(sign)
             r,reason=reverse_plan(p,dict(price=100),Q,1000,2.5,F,S)
             self.assertIsNone(reason)
-            self.assertEqual((r['sign'],r['stop'],r['target']),(-sign,p['target'],p['stop']))
+            self.assertEqual(r['sign'],-sign)
+            self.assertAlmostEqual(r['stop'],r['entry']*(1-r['sign']*.003))
+            self.assertAlmostEqual(r['target'],r['entry']*(1+r['sign']*.003))
             self.assertEqual(r['entry'],(Q[2] if -sign==1 else Q[1])*(1-sign*S))
             self.assertNotEqual(r['entry'],p['entry'])
             self.assertLessEqual(r['planned_risk'],2.5)
             self.assertLessEqual(r['qty']*r['entry'],1000)
-            self.assertEqual(r['strategy'],'reverse_market_adaptive')
+            self.assertEqual(r['strategy'],'reverse_market_30_30_adaptive')
             self.assertEqual(r['entry_model'],'market_bbo')
     def test_no_extra_signal_deviation_gate(self):
         p=self.original(1)
         r,reason=reverse_plan(p,dict(price=101),Q,1000,2.5,F,S)
         self.assertIsNone(reason)
-    def test_target_already_crossed(self):
-        self.assertEqual(reverse_plan(self.original(1,.0001),dict(price=100),Q,1000,2.5,F,S)[1],'reverse_levels')
+    def test_original_target_does_not_gate_fixed_levels(self):
+        r,reason=reverse_plan(self.original(1,.0001),dict(price=100),Q,1000,2.5,F,S)
+        self.assertIsNone(reason)
+        self.assertAlmostEqual(r['target'],r['entry']*.997)
     def test_liquidity_caps_size(self):
         q=(*Q[:3],.1,.1,1)
         r,reason=reverse_plan(self.original(1),dict(price=100),q,1000,2.5,F,S)

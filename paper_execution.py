@@ -8,6 +8,7 @@ from decimal import Decimal, ROUND_DOWN
 from urllib.request import Request, urlopen
 from urllib.parse import urlencode
 from depth_book import walk
+from reverse_trade import reverse_levels
 
 
 def setting(name,default,lo,hi):
@@ -116,13 +117,14 @@ def ioc(q,book,buy,requested,rule,slip,tolerance):
 def apply_entry(plan,fill,fee,slip,budget,equity):
     """A submitted IOC may fill worse; never silently discard a filled trade."""
     entry=fill['price'];qty=fill['filled_qty'];sign=plan['sign']
-    stopfill=plan['stop']*(1-sign*slip)
+    stop,target=reverse_levels(entry,sign) if plan.get('reverse_fixed_levels') else (plan['stop'],plan['target'])
+    stopfill=stop*(1-sign*slip)
     risk=qty*(sign*(entry-stopfill)+fee*(entry+stopfill))
-    return dict(plan,entry=entry,qty=qty,entry_fill=fill,fee=fee,
+    return dict(plan,entry=entry,stop=stop,target=target,qty=qty,entry_fill=fill,fee=fee,
                 strategy=plan['strategy'].replace('reverse_market_','reverse_exec_',1),
                 entry_model='delayed_ioc_depth',planned_risk=plan['planned_risk'],
                 arrival_stop_risk=risk,risk_overrun=risk>budget or entry*qty>equity,
-                stop_distance=abs(plan['stop']/entry-1),
+                stop_distance=abs(stop/entry-1),
                 entry_delta_bps=sign*(entry/plan['original_plan']['entry']-1)*10000)
 
 

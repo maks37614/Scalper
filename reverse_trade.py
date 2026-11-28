@@ -1,19 +1,20 @@
 """Market-depth paper reversal of a normally admitted signal."""
 import math
 
+REVERSE_DISTANCE=.003
+
+def reverse_levels(entry,sign):
+    return entry*(1-sign*REVERSE_DISTANCE),entry*(1+sign*REVERSE_DISTANCE)
+
 
 def reverse_plan(original,signal,q,equity,budget,fee,slip,book=None):
     sign=-original['sign']
-    stop=original['target'];target=original['stop']
     _,bid,ask,bqty,aqty,_=q
-    # Preserve the original absolute exit levels, not the impossible shared fill.
+    # Fixed symmetric price distances on the actual reverse fill.
     best=(ask if sign==1 else bid)*(1+sign*slip)
-    exit_quote=bid if sign==1 else ask
-    def between(price):
-        return math.isfinite(price) and sign*(price-stop)>0 and sign*(target-price)>0
-    if not between(best) or not between(exit_quote):return None,'reverse_levels'
-    stopfill=stop*(1-sign*slip)
     def unit_risk(entry):
+        stop,_=reverse_levels(entry,sign)
+        stopfill=stop*(1-sign*slip)
         return sign*(entry-stopfill)+fee*(entry+stopfill)
     unit=unit_risk(best)
     if not math.isfinite(unit) or unit<=0 or budget<=0 or equity<=0:return None,'reverse_risk'
@@ -28,7 +29,7 @@ def reverse_plan(original,signal,q,equity,budget,fee,slip,book=None):
     def feasible(qty,fill):
         if fill is None:return False
         entry=fill['price'];risk=qty*unit_risk(entry)
-        return between(entry) and 0<risk<=budget and qty*entry<=equity
+        return math.isfinite(entry) and entry>0 and 0<risk<=budget and qty*entry<=equity
     qty=cap;fill=fill_at(qty)
     if not feasible(qty,fill):
         # Reduce planned size, rather than fabricate an opposite-side fill.
@@ -42,10 +43,10 @@ def reverse_plan(original,signal,q,equity,budget,fee,slip,book=None):
         if qty<=0:return None,'reverse_depth_or_risk'
         fill=fill_at(qty)
         if not feasible(qty,fill):return None,'reverse_depth_or_risk'
-    entry=fill['price']
+    entry=fill['price'];stop,target=reverse_levels(entry,sign)
     return dict(original,entry=entry,stop=stop,target=target,qty=qty,sign=sign,
-                strategy='reverse_market_'+original['strategy'],stop_distance=abs(stop/entry-1),
-                stop_source='swapped_original_target',entry_fill=fill,reverse=True,
+                strategy='reverse_market_30_30_'+original['strategy'],stop_distance=REVERSE_DISTANCE,
+                stop_source='reverse_fixed_30_30',reverse_fixed_levels=True,entry_fill=fill,reverse=True,
                 entry_model='market_depth' if book is not None else 'market_bbo',
                 original_plan={k:original[k] for k in ('entry','stop','target','sign','qty','entry_fill') if k in original},
                 planned_risk=qty*unit_risk(entry),

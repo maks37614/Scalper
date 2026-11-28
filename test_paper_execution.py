@@ -36,6 +36,16 @@ class Tests(unittest.TestCase):
         p=apply_entry(plan,fill,.0006,.0005,2.5,1000)
         self.assertEqual(p['qty'],2.);self.assertTrue(p['risk_overrun'])
         self.assertEqual(p['strategy'],'reverse_exec_adaptive')
+    def test_fixed_levels_rebased_on_arrival(self):
+        for sign in (1,-1):
+            plan=dict(sign=sign,entry=100,stop=100*(1-sign*.003),target=100*(1+sign*.003),planned_risk=2.5,strategy='reverse_market_30_30_adaptive',original_plan={'entry':100},reverse_fixed_levels=True)
+            fill=dict(price=101.,filled_qty=2.,partial=False)
+            p=apply_entry(plan,fill,.0006,.0005,2.5,1000)
+            self.assertAlmostEqual(p['stop'],101*(1-sign*.003))
+            self.assertAlmostEqual(p['target'],101*(1+sign*.003))
+            self.assertAlmostEqual(p['stop_distance'],.003)
+            self.assertEqual(p['strategy'],'reverse_exec_30_30_adaptive')
+            self.assertAlmostEqual(p['arrival_stop_risk'],2*(sign*(101-p['stop']*(1-sign*.0005))+.0006*(101+p['stop']*(1-sign*.0005))))
     def test_missing_rules(self):
         self.assertIsNone(RuleCache().get('binance','TESTUSDT'))
 if __name__=='__main__':unittest.main()
