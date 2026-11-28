@@ -24,7 +24,9 @@ def evaluate(signal,cost,context,book):
     if not isinstance(w,dict) or not all(finite(w.get(k)) for k in ('movePct','deltaPct','usd')):return None
     if w['usd']<=0 or abs(w['deltaPct'])>100:return None
     progress=sign*w['movePct']*100;delta=sign*w['deltaPct']
-    hurdle=cost['hurdle_bps']
+    full=cost.get('full_size_hurdle_bps')
+    hurdle=full if finite(full) else cost['hurdle_bps']
+    hurdle_source=cost.get('hurdle_source','top_of_book')
     if hurdle<0:return None
     # This is a past-move/cost comparison, not projected future return.
     multiple=progress/hurdle if hurdle>0 else None
@@ -43,6 +45,7 @@ def evaluate(signal,cost,context,book):
     elif 'opposing_wall' in flags:label='wall_risk'
     elif ctx.get('label')=='continuing' and delta>=35 and finite(pace) and pace>=3:label='aligned_evidence'
     else:label='cost_covered_history'
-    return dict(version=1,label=label,route=route,window_ms=duration,progress_bps=progress,
+    return dict(version=2,label=label,route=route,window_ms=duration,progress_bps=progress,
+                hurdle_source=hurdle_source,
                 hurdle_bps=hurdle,progress_multiple=multiple,directional_delta_pct=delta,
                 pace_ratio=pace if finite(pace) and pace>=0 else None,flags=flags)

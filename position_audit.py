@@ -1,5 +1,6 @@
 """Sampled liquidation PnL for an admitted paper position, not actual fills."""
 import math
+from cost_model import net_band,TARGETS
 
 class PositionAudit:
     def __init__(self, position, fee=.0006, slip=.0005):
@@ -7,6 +8,7 @@ class PositionAudit:
         self.fee=fee; self.slip=slip
         self.samples=0; self.missing=0; self.last_ms=None; self.last_known_ms=None
         self.best=None; self.worst=None; self.peak=0.; self.drawdown=0.; self.max_gap_ms=0
+        self.first_target_ms={str(t):None for t in TARGETS}
 
     def observe(self, q, elapsed, book=None):
         if type(elapsed) is not int or elapsed<0 or (self.last_ms is not None and elapsed<self.last_ms):
@@ -28,6 +30,9 @@ class PositionAudit:
             self.max_gap_ms=max(self.max_gap_ms,elapsed-self.last_known_ms)
         self.last_known_ms=elapsed
         self.samples+=1
+        bps=net/(self.entry*self.qty)*10000
+        for t in TARGETS:
+            if bps>=t and self.first_target_ms[str(t)] is None:self.first_target_ms[str(t)]=elapsed
         self.best=net if self.best is None else max(self.best,net)
         self.worst=net if self.worst is None else min(self.worst,net)
         self.peak=max(self.peak,net)
@@ -35,7 +40,9 @@ class PositionAudit:
 
     def summary(self):
         notional=self.entry*self.qty
-        return dict(version=1,samples=self.samples,missing=self.missing,last_known_ms=self.last_known_ms,
+        peak_bps=self.best/notional*10000 if self.best is not None else None
+        return dict(version=2,peak_net_bps=peak_bps,peak_net_band=net_band(peak_bps),
+                    first_target_ms=dict(self.first_target_ms),samples=self.samples,missing=self.missing,last_known_ms=self.last_known_ms,
                     max_gap_ms=self.max_gap_ms if self.samples>=2 else None,
                     best_net=self.best,worst_net=self.worst,
                     drawdown_usd=self.drawdown if self.samples else None,

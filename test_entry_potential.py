@@ -37,8 +37,13 @@ class Tests(unittest.TestCase):
                 return dict(price=99.8)
         r=evaluate(1,100.06,Q,F,S,position=dict(qty=5),book=Book())
         self.assertLess(r['current_net_bps'],-30)
+        self.assertEqual(r['hurdle_source'],'depth')
+        self.assertGreater(r['full_size_hurdle_bps'],r['hurdle_bps'])
+        self.assertEqual(r['target_moves_bps']['0'],r['full_size_hurdle_bps'])
         b=Book();b.seq=2
-        self.assertEqual(evaluate(1,100.06,Q,F,S,position=dict(qty=5),book=b)['current_fill_status'],'unavailable')
+        missing=evaluate(1,100.06,Q,F,S,position=dict(qty=5),book=b)
+        self.assertEqual(missing['current_fill_status'],'unavailable')
+        self.assertIsNone(missing['target_moves_bps'])
     def test_missing_and_invalid(self):
         self.assertEqual(evaluate(1,100,Q,F,S)['current_fill_status'],'size_unknown')
         self.assertIsNone(evaluate(1,100,Q,float('nan'),S))
