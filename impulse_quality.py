@@ -5,7 +5,7 @@ from entry_potential import evaluate as potential
 from entry_book_context import evaluate as book_context
 
 VERSION=1
-REASONS=('history','weak_move','weak_delta','weak_pace','micro_missing','micro_stall','opposite_flow','retracing','weakening','inefficient','late_chase','live_flow','quote_reversal','book_missing','opposing_wall','exit_depth','below_cost','bad_evidence')
+REASONS=('history','weak_move','weak_delta','weak_pace','micro_missing','micro_stall','opposite_flow','retracing','weakening','inefficient','late_chase','live_flow','extended_impulse','quote_reversal','book_missing','opposing_wall','exit_depth','below_cost','bad_evidence')
 
 
 def volatility(rows,end):
@@ -34,6 +34,25 @@ def window(rows,end,n,sign,micro=False,offset=0):
     aggressive=usd*(1+delta/100)/2
     return dict(move=progress,delta=delta,usd=usd,events=sum(r[c] for r in part),
                 efficiency=progress/(aggressive/10000) if aggressive>0 else None)
+
+
+def phase_context(rows,end,duration,sign,progress,floor,recent,previous):
+    """Compare non-overlapping pre-signal history; never infer an exact onset."""
+    boundary=end-max(1,math.ceil(duration/1000))
+    part=[r for r in rows if boundary-10<=r[0]<boundary]
+    out=dict(label='unknown',coverage=len(part))
+    if len(part)<8 or part[-1][0]!=boundary-1 or part[0][0]>boundary-9:return out
+    prior=sign*100*(part[-1][2]/part[0][1]-1)
+    usd=sum(r[5]+r[6] for r in part)
+    delta=sign*100*sum(r[5]-r[6] for r in part)/usd if usd>0 else 0.
+    out.update(prior_move_pct=prior,prior_delta_pct=delta,label='fresh_or_mixed')
+    if prior<max(.5,2*floor,2*progress) or delta<20:return out
+    out['label']='extended_continuing'
+    if previous and previous['move']>=.02 and previous['usd']>0:
+        pace=recent['usd']/previous['usd'];ratio=recent['move']/previous['move']
+        out.update(pace_ratio=pace,progress_ratio=ratio)
+        if ratio<=.65 and pace<=1.0:out['label']='extended_weakening'
+    return out
 
 
 def assess(signal,rows,micro_rows,at,price):
@@ -86,6 +105,9 @@ def assess(signal,rows,micro_rows,at,price):
         out['pace_500']=recent['usd']/old['usd']
         if recent['usd']>=old['usd']*.8 and old['efficiency'] and recent['efficiency'] is not None and recent['efficiency']<old['efficiency']*.35:return reject('inefficient')
         if recent['usd']<old['usd']*.5 and recent['move']<old['move']*.5:return reject('weakening')
+    phase=phase_context(rows,end,duration,sign,progress,floor,recent,old)
+    out['phase']=phase
+    if phase['label']=='extended_weakening':return reject('extended_impulse')
     ctx=signal.get('impulse_context') or {}
     if ctx.get('label')=='retracing':return reject('retracing')
     if route=='flow_5s' and ctx.get('label') in ('weakening','stall_candidate'):return reject('weakening')
@@ -103,6 +125,15 @@ def still_valid(signal,tape,at,price):
     if drift<-.04:return 'retracing'
     if drift>.08:return 'late_chase'
     if tape.micro is None:return 'live_flow'
+    # The current bucket is incomplete, but an observed opposing burst is
+    # already evidence. Do not use its volume as a completed-window signal.
+    if tape.micro.rows:
+        last=tape.micro.rows[-1]
+        total=last[3]+last[4]
+        if last[0]==at//50 and last[5]>=2 and total>0:
+            delta=sign*100*(last[3]-last[4])/total
+            move=sign*100*(last[2]/last[1]-1)
+            if delta<=-50 and move<=-.02:return 'live_flow'
     w=window(tape.micro.rows,at//50,5,sign,True)
     if w and w['events']>=2 and w['delta']<=-25 and w['move']<=-.02:return 'live_flow'
     return None
@@ -118,6 +149,7 @@ def entry_gate(signal,q,now,position,fee,slip,book,ioc_exit=None,require_ioc=Fal
     progress=quality.get('progress_pct')
     if type(progress) not in (int,float) or not math.isfinite(progress) or progress<=0:return reject('quality_bad_evidence')
     if type(quality.get('at')) is not int or not 0<=now-quality['at']<=1500:return reject('quality_bad_evidence')
+    if not 0<=now-q[0]<=250:return reject('quality_quote_stale')
     if q[0]<quality['at']-100:return reject('quality_quote_reversal')
     sign=position['sign'];mid=(q[1]+q[2])/2
     drift=sign*10000*(mid/signal['price']-1)

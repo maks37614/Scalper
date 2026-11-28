@@ -1,5 +1,5 @@
 import unittest
-from impulse_quality import assess,entry_gate,volatility,still_valid
+from impulse_quality import assess,entry_gate,volatility,still_valid,phase_context
 from depth_book import DepthBook
 
 N=1800000000000
@@ -45,6 +45,48 @@ class Tests(unittest.TestCase):
         # Opposing recent 250ms trades, still near the original anchor.
         tape.micro.rows=[[B-5+i,100.12-i*.01,100.11-i*.01,0,1000,2,(B-5+i)*50+40] for i in range(5)]
         self.assertEqual(still_valid(s,tape,N,s['price']),'live_flow')
+    def test_phase_distinguishes_extension_both_sides(self):
+        for sign in (1,-1):
+            s,r,m=sample(sign)
+            for row in r:
+                if E-15<=row[0]<E-5:
+                    row[1]=100+sign*(row[0]-(E-15))*.12
+                    row[2]=row[1]+sign*.12
+                    row[5],row[6]=(3000,500) if sign==1 else (500,3000)
+            prior=dict(move=.10,usd=5000)
+            recent=dict(move=.04,usd=4500)
+            self.assertEqual(phase_context(r,E,5000,sign,.4,.25,recent,prior)['label'],'extended_weakening')
+            recent['move']=.12
+            self.assertEqual(phase_context(r,E,5000,sign,.4,.25,recent,prior)['label'],'extended_continuing')
+            self.assertEqual(phase_context(r[-5:],E,5000,sign,.4,.25,recent,prior)['label'],'unknown')
+    def test_assess_rejects_extended_weakening(self):
+        for sign in (1,-1):
+            s,r,m=sample(sign)
+            for row in r:
+                if E-15<=row[0]<E-5:
+                    row[1]=100+sign*(row[0]-(E-15))*.12
+                    row[2]=row[1]+sign*.12
+                    row[3],row[4]=sorted((row[1],row[2]))
+                    row[5],row[6]=(3000,500) if sign==1 else (500,3000)
+            for i,row in enumerate(m):
+                row[1]=100+sign*(i*.01 if i<10 else .10+(i-10)*.004)
+                row[2]=row[1]+sign*(.01 if i<10 else .004)
+            s['price']=m[-1][2]
+            q,v=assess(s,r,m,N,s['price'])
+            self.assertEqual(q['reason'],'extended_impulse',q)
+    def test_stale_quote_rejected(self):
+        s,r,m=sample();s['quality']=assess(s,r,m,N,s['price'])[0]
+        ref=s['price'];b=DepthBook('binance','TESTUSDT')
+        q=b.update(dict(e='depthUpdate',s='TESTUSDT',E=N,u=1,b=[[str(ref-.01),'100']],a=[[str(ref+.01),'100']]))
+        p=dict(entry=q[2]*1.0005,qty=2,sign=1)
+        self.assertIsNone(entry_gate(s,q,N+250,p,.0006,.0005,b)[0])
+        self.assertEqual(entry_gate(s,q,N+251,p,.0006,.0005,b)[0],'quality_quote_stale')
+    def test_current_bucket_opposition(self):
+        from types import SimpleNamespace
+        s,r,m=sample();s['quality']=assess(s,r,m,N,s['price'])[0]
+        m.append([B,100.10,100.07,0,5000,2,N+10])
+        tape=SimpleNamespace(micro=SimpleNamespace(rows=m))
+        self.assertEqual(still_valid(s,tape,N+10,s['price']),'live_flow')
     def test_weak(self):
         s,r,m=sample(weak=True)
         self.assertEqual(assess(s,r,m,N,s['price'])[0]['reason'],'weak_move')

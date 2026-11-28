@@ -420,6 +420,8 @@ def render_trade(trade_id):
         if p.get('quality_version'):
             quality=(entry_evidence.get('quality') or {}).get('signal') or {}
             details.extend([('Фільтр імпульсу',quality.get('reason','—')),('Рух імпульсу %',number(quality.get('progress_pct'),4)),('Мінімальний рух %',number(quality.get('move_floor_pct'),4)),('Delta імпульсу %',number(quality.get('delta_pct'))),('Прискорення від бази',number(quality.get('pace_ratio')))])
+            phase=quality.get('phase') or {}
+            details.extend([('Фаза імпульсу',phase.get('label','—')),('Попередній рух за 10с %',number(phase.get('prior_move_pct'),4)),('Попередня Delta %',number(phase.get('prior_delta_pct'))),('Рух 500мс / попередні 500мс',number(phase.get('progress_ratio')))])
         if p.get('reverse_net_levels'):
             trigger=depth_data.get('net_trigger') or {}
             details.extend([('Ціль чистого PnL %','+0,30'),('Стоп чистого PnL %','−0,30'),('SL / TP','Орієнтовні котирування; рішення за чистим PnL'),('PnL на момент сигналу виходу %',number(trigger.get('net_pct'),4)),('Джерело оцінки виходу',trigger.get('source','—'))])

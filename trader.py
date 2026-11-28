@@ -311,7 +311,7 @@ async def session(s,ledger,pool=None):
                 return quote_from(msg)
             def accept(q):
                 now=NOW()
-                return fresh(q[0],now,1000) and q[0]>=s['signal_at']-250
+                return fresh(q[0],now,250 if QUALITY else 1000) and q[0]>=s['signal_at']-250
             ws,q,route=await acquire(exchange,symbol,pool,time.monotonic()+min(1,remaining),connect,subscription,entry_parse,accept,DEPTH,trace=trace)
             current,status,_=read_signals(NOW())
             now=NOW()
@@ -348,7 +348,7 @@ async def session(s,ledger,pool=None):
                 if status!='ok' or not any(x==s for x in latest):
                     ledger.record(s,'signal_withdrawn',evidence(q,NOW(),p));return
                 admission_now=NOW()
-                if not eligible(s,admission_now) or not fresh(q[0],admission_now,1000):
+                if not eligible(s,admission_now) or not fresh(q[0],admission_now,250):
                     ledger.record(s,'signal_expired',evidence(q,admission_now,p));return
             if EXECUTION:
                 requested=order_qty(p['qty'],rule,(q[1]+q[2])/2)
