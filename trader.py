@@ -3,18 +3,24 @@ import asyncio, json, math, os, re, sqlite3, time
 from datetime import datetime, timezone
 from pathlib import Path
 import websockets
+from warm_quotes import WarmPool, connect, subscription
 
 NOW=lambda:int(time.time()*1000)
 SIGNALS=Path(os.getenv('SIGNALS_FILE','/signals/signals.json'))
 DB=os.getenv('TRADER_DB','/data/trader.sqlite3')
 FEE=.0006; SLIP=.0005; STOP=.003; TARGET=.009; RISK=.0025; INITIAL=1000.; MAX_HOLD=15000
 
-def pos(x): return isinstance(x,(int,float)) and not isinstance(x,bool) and math.isfinite(x) and x>0
+def pos(x):
+    try: return type(x) in (int,float) and math.isfinite(x) and x>0
+    except OverflowError: return False
 
 def fresh(at,now,limit): return type(at) is int and 0<=now-at<=limit
 
+def signal_shape(s):
+    return isinstance(s,dict) and s.get('exchange') in ('binance','bybit') and s.get('direction') in ('up','down') and isinstance(s.get('symbol'),str) and bool(re.fullmatch(r'[A-Z0-9]{1,32}USDT',s['symbol'])) and pos(s.get('price')) and type(s.get('signal_at')) is int and type(s.get('decision_at')) is int and 0<s['signal_at']<=s['decision_at']
+
 def eligible(s,now):
-    return isinstance(s,dict) and s.get('exchange') in ('binance','bybit') and s.get('direction') in ('up','down') and isinstance(s.get('symbol'),str) and bool(re.fullmatch(r'[A-Z0-9]{2,32}USDT',s['symbol'])) and pos(s.get('price')) and fresh(s.get('decision_at'),now,1000) and fresh(s.get('signal_at'),now,2500) and s['signal_at']<=s['decision_at']
+    return signal_shape(s) and fresh(s['decision_at'],now,1000) and fresh(s['signal_at'],now,2500)
 
 def ident(s): return f"{s['exchange']}:{s['symbol']}:{s['direction']}:{s['signal_at']}"
 
@@ -68,6 +74,20 @@ class Ledger:
             self.db.execute("UPDATE trades SET closed=?,reason='unresolved_restart' WHERE closed IS NULL",(NOW(),))
             self.db.execute('CREATE TABLE IF NOT EXISTS diagnostics(key TEXT PRIMARY KEY, value TEXT NOT NULL)')
             self.db.execute('CREATE TABLE IF NOT EXISTS outcomes(id TEXT PRIMARY KEY, at INTEGER NOT NULL, symbol TEXT NOT NULL, exchange TEXT NOT NULL, outcome TEXT NOT NULL)')
+            self.db.execute('CREATE TABLE IF NOT EXISTS observations(id TEXT PRIMARY KEY, at INTEGER NOT NULL, age_ms INTEGER NOT NULL, reason TEXT NOT NULL)')
+    def observe(self,s,now,reason):
+        with self.db:
+            self.db.execute('INSERT OR IGNORE INTO observations VALUES (?,?,?,?)',(ident(s),now,now-s['decision_at'],reason))
+            self.db.execute('DELETE FROM observations WHERE at<?',(now-7*86400000,))
+    def observed_outcome(self,s,reason):
+        with self.db: self.db.execute('UPDATE observations SET reason=? WHERE id=?',(reason,ident(s)))
+    def block_reason(self,now):
+        if self.db.execute("SELECT 1 FROM trades WHERE reason LIKE 'unresolved%' LIMIT 1").fetchone():return 'unresolved_halt'
+        if self.db.execute('SELECT 1 FROM trades WHERE closed IS NULL LIMIT 1').fetchone():return 'position_open'
+        if self.equity()<=0 or self.remaining_risk(now)<=0:return 'daily_risk_halt'
+        last=self.db.execute('SELECT coalesce(max(opened),0) FROM trades').fetchone()[0]
+        if now-last<30000:return 'cooldown'
+        return None
     def record(self,s,outcome):
         with self.db:
             self.db.execute('INSERT OR REPLACE INTO outcomes VALUES (?,?,?,?,?)',(ident(s),NOW(),s['symbol'],s['exchange'],outcome))
@@ -84,12 +104,7 @@ class Ledger:
             self.db.execute('DELETE FROM attempts WHERE at<?',(now-86400000,))
             return self.db.execute('INSERT OR IGNORE INTO attempts VALUES (?,?)',(ident(s),now)).rowcount==1
     def equity(self): return INITIAL+self.db.execute('SELECT coalesce(sum(net),0) FROM trades').fetchone()[0]
-    def can_trade(self,now):
-        if self.db.execute("SELECT 1 FROM trades WHERE closed IS NULL OR reason LIKE 'unresolved%' LIMIT 1").fetchone(): return False
-        day=now//86400000*86400000
-        pnl=self.db.execute('SELECT coalesce(sum(net),0) FROM trades WHERE closed>=?',(day,)).fetchone()[0]
-        last=self.db.execute('SELECT coalesce(max(opened),0) FROM trades').fetchone()[0]
-        return self.equity()>0 and self.remaining_risk(now)>0 and now-last>=30000
+    def can_trade(self,now): return self.block_reason(now) is None
     def open(self,s,p):
         with self.db:self.db.execute('INSERT INTO trades(id,signal,opened,position) VALUES(?,?,?,?)',(ident(s),json.dumps(s),p['opened_at'],json.dumps(p)))
     def close(self,s,reason,price=None,net=None):
@@ -100,79 +115,137 @@ class Ledger:
 
 def log(event,**kwargs): print(json.dumps(dict(event=event,at=NOW(),**kwargs),allow_nan=False),flush=True)
 
-async def session(s,ledger):
-    p=None; last=None; started=time.monotonic(); exchange=s['exchange']; symbol=s['symbol']
-    url=f'wss://fstream.binance.com/public/ws/{symbol.lower()}@bookTicker' if exchange=='binance' else 'wss://stream.bybit.com/v5/public/linear'
+async def session(s,ledger,pool=None):
+    p=None; opened=False; finalized=False; ws=None
+    started=time.monotonic(); exchange=s['exchange']; symbol=s['symbol']
+    route='cold'
     try:
-        async with asyncio.timeout(max(.001,min(1,(s['decision_at']+1000-NOW())/1000))):
-            ws=await websockets.connect(url,open_timeout=1,close_timeout=.2,max_size=65536,max_queue=8,ping_interval=15)
-            try:
-                if exchange=='bybit': await ws.send(json.dumps({'op':'subscribe','args':[f'orderbook.1.{symbol}']}))
-                while True:
-                    q=parse_quote(exchange,symbol,json.loads(await ws.recv()))
-                    if q and fresh(q[0],NOW(),1000):break
-                now=NOW()
-                p,rejection=plan_checked(s,q,ledger.equity(),now,ledger.remaining_risk(now))
-            except BaseException:
-                await ws.close(); raise
-        try:
-            if not p:
-                ledger.record(s,rejection);log('rejected_quote',symbol=symbol,reason=rejection);return
-            ledger.open(s,p);ledger.record(s,'entry');log('entry',signal=s,position=p,decision_latency_ms=p['opened_at']-s['decision_at']);last=q
-            last_monotonic=time.monotonic(); opened_monotonic=last_monotonic
-            gap=4.5 if exchange=='bybit' else 3.
+        remaining=(s['decision_at']+1000-NOW())/1000
+        if remaining<=0:
+            ledger.record(s,'signal_expired');return
+        async with asyncio.timeout(min(1,remaining)):
+            ws=pool.take(exchange) if pool else None
+            if ws is not None:
+                route='warm'
+                await ws.send(json.dumps(subscription(exchange,symbol)))
+            else:
+                url=f'wss://fstream.binance.com/public/ws/{symbol.lower()}@bookTicker' if exchange=='binance' else 'wss://stream.bybit.com/v5/public/linear'
+                ws=await connect(url,1)
+                if exchange=='bybit':await ws.send(json.dumps(subscription(exchange,symbol)))
             while True:
-                remain=min(gap-(time.monotonic()-last_monotonic),MAX_HOLD/1000+gap-(time.monotonic()-opened_monotonic))
-                if remain<=0: raise TimeoutError('quote gap or exit deadline')
-                q=parse_quote(exchange,symbol,json.loads(await asyncio.wait_for(ws.recv(),timeout=remain)))
+                msg=json.loads(await ws.recv())
+                if isinstance(msg,dict) and (msg.get('success') is False or 'code' in msg and 'msg' in msg):
+                    raise RuntimeError('subscription rejected')
+                q=parse_quote(exchange,symbol,msg)
                 now=NOW()
-                if not q or not fresh(q[0],now,1000):continue
-                if q[5]<last[5] or q[0]<last[0]:raise RuntimeError('book reset')
-                if q[5]==last[5]:
-                    if q[1:5]!=last[1:5]: raise RuntimeError('inconsistent sequence')
-                    if exchange!='bybit' or q[0]<=last[0]:continue
-                last=q;last_monotonic=time.monotonic()
-                result=exit_plan(p,q,now)
-                if result:
-                    reason,price,net=result;ledger.close(s,reason,price,net);ledger.record(s,reason);log('exit',symbol=symbol,reason=reason,price=price,net=net,summary=ledger.summary());p=None;return
-        finally: await ws.close()
+                if q and fresh(q[0],now,1000) and q[0]>=s['signal_at']-250:break
+            current,status,_=read_signals(NOW())
+            now=NOW()
+            if status!='ok' or not any(signal_shape(x) and ident(x)==ident(s) and x==s for x in current):
+                ledger.record(s,'signal_withdrawn');return
+            if not ledger.can_trade(now):
+                ledger.record(s,'risk_or_position_block');return
+            p,rejection=plan_checked(s,q,ledger.equity(),now,ledger.remaining_risk(now))
+            if not p:
+                ledger.record(s,rejection);log('rejected_quote',symbol=symbol,reason=rejection,route=route);return
+            if not eligible(s,NOW()):
+                ledger.record(s,'signal_expired');return
+            ledger.open(s,p);opened=True
+            ledger.record(s,'entry')
+        log('entry',signal=s,position=p,decision_latency_ms=p['opened_at']-s['decision_at'],route=route,quote_age_ms=p['opened_at']-q[0])
+        last=q; last_monotonic=time.monotonic(); opened_monotonic=last_monotonic
+        gap=4.5 if exchange=='bybit' else 3.
+        while True:
+            remain=min(gap-(time.monotonic()-last_monotonic),MAX_HOLD/1000+gap-(time.monotonic()-opened_monotonic))
+            if remain<=0:raise TimeoutError('quote gap or exit deadline')
+            q=parse_quote(exchange,symbol,json.loads(await asyncio.wait_for(ws.recv(),timeout=remain)))
+            now=NOW()
+            if not q or not fresh(q[0],now,1000):continue
+            if q[5]<last[5] or q[0]<last[0]:raise RuntimeError('book reset')
+            if q[5]==last[5]:
+                if q[1:5]!=last[1:5]:raise RuntimeError('inconsistent sequence')
+                if exchange!='bybit' or q[0]<=last[0]:continue
+            last=q;last_monotonic=time.monotonic()
+            # Wall-clock corrections must not extend the holding period.
+            elapsed=int((time.monotonic()-opened_monotonic)*1000)
+            result=exit_plan(p,q,p['opened_at']+elapsed)
+            if result:
+                reason,price,net=result
+                ledger.close(s,reason,price,net);finalized=True
+                ledger.record(s,reason)
+                log('exit',symbol=symbol,reason=reason,price=price,net=net,summary=ledger.summary());return
+    except sqlite3.Error:
+        # A failed durable ledger write is fatal. Restart marks open trades unresolved.
+        raise
     except Exception as exc:
-        if p:ledger.close(s,'unresolved_stream');ledger.record(s,'unresolved_stream');log('unresolved',symbol=symbol,error=type(exc).__name__)
-        else:
-            ledger.record(s,'no_fill_'+type(exc).__name__);log('no_fill',symbol=symbol,error=type(exc).__name__,elapsed_ms=int((time.monotonic()-started)*1000))
+        if opened and not finalized:
+            ledger.close(s,'unresolved_stream');ledger.record(s,'unresolved_stream')
+            log('unresolved',symbol=symbol,error=type(exc).__name__)
+        elif not finalized:
+            ledger.record(s,'no_fill_'+type(exc).__name__)
+            log('no_fill',symbol=symbol,error=type(exc).__name__,route=route,elapsed_ms=int((time.monotonic()-started)*1000))
+    finally:
+        if ws is not None:
+            try:await ws.close()
+            except Exception:pass
 
 def read_signals(now):
     try:
         if SIGNALS.stat().st_size>65536: raise ValueError('oversize')
         with SIGNALS.open() as fh: data=json.load(fh)
         if not isinstance(data,dict) or not isinstance(data.get('signals'),list): raise ValueError('invalid signals')
+        now=NOW() # atomic snapshot may have been published during the read
         at=data.get('bridge_at')
         status=data.get('bridge_status','unknown')
         if not fresh(at,now,3000): return [],'bridge_stale',at if type(at) is int else None
         if status!='ok':return [],status if status in ('starting','account_selection_required','account_disabled_or_missing','source_error') else 'bridge_unknown',at
-        return data['signals'][:25],status,at
+        return [s for s in data['signals'][:25] if signal_shape(s)],status,at
     except (OSError,ValueError,AttributeError,TypeError):return [],'bridge_unavailable',None
 
 async def main():
-    ledger=Ledger(DB);log('startup',summary=ledger.summary()); last_attempt=0.; last_status=0.; last_diag=0.; last_bridge=None
-    while True:
-        now=NOW(); signals,bridge_status,bridge_at=read_signals(now)
-        valid=[s for s in signals if eligible(s,now)]
-        newest=max((s for s in signals if isinstance(s,dict) and type(s.get('decision_at')) is int),key=lambda s:s['decision_at'],default=None)
-        can_trade=ledger.can_trade(now)
-        if time.monotonic()-last_diag>=2 or bridge_status!=last_bridge:
-            ledger.diagnostics(at=now,bridge_status=bridge_status,bridge_at=bridge_at,history_count=len(signals),fresh_count=len(valid),newest=newest,can_trade=can_trade)
-            last_diag=time.monotonic()
-            if bridge_status!=last_bridge:log('bridge',status=bridge_status);last_bridge=bridge_status
-        if time.monotonic()-last_status>=60:
-            log('status',summary=ledger.summary(),can_trade=can_trade,bridge=bridge_status,history_count=len(signals),newest_age_ms=now-newest['decision_at'] if newest else None)
-            last_status=time.monotonic()
-        if can_trade and time.monotonic()-last_attempt>=3:
-            for s in valid:
-                if ledger.reserve(s,now):
-                    last_attempt=time.monotonic()
-                    ledger.record(s,'attempt')
-                    log('signal',symbol=s['symbol'],exchange=s['exchange'],direction=s['direction'],decision_age_ms=now-s['decision_at'])
-                    await session(s,ledger);break
-        await asyncio.sleep(.1)
-if __name__=='__main__': asyncio.run(main())
+    ledger=Ledger(DB);pool=WarmPool();pool.start();task=None
+    log('startup',summary=ledger.summary());last_attempt=0.;last_status=0.;last_diag=0.;last_bridge=None
+    seen=set(); initialized=False
+    try:
+        while True:
+            if task is not None and task.done():
+                task.result();task=None
+            signals,bridge_status,bridge_at=read_signals(NOW());now=NOW()
+            valid=[s for s in signals if eligible(s,now)]
+            newest=max(signals,key=lambda s:s['decision_at'],default=None)
+            block='session_busy' if task is not None else ledger.block_reason(now)
+            if not block and time.monotonic()-last_attempt<3:block='attempt_cooldown'
+            if bridge_status=='ok':
+                keys={ident(s) for s in signals}
+                if not initialized:
+                    # Initial history isn't a newly received signal unless still fresh.
+                    seen=keys-{ident(s) for s in valid};initialized=True
+                for s in signals:
+                    if ident(s) not in seen:
+                        reason='expired_before_entry' if not eligible(s,now) else block or 'available'
+                        ledger.observe(s,now,reason)
+                seen=keys
+            if time.monotonic()-last_diag>=2 or bridge_status!=last_bridge:
+                ledger.diagnostics(at=now,bridge_status=bridge_status,bridge_at=bridge_at,history_count=len(signals),fresh_count=len(valid),newest=newest,can_trade=not block and bridge_status=='ok',block_reason=block,quote_ready=pool.ready())
+                last_diag=time.monotonic()
+                if bridge_status!=last_bridge:log('bridge',status=bridge_status);last_bridge=bridge_status
+            if time.monotonic()-last_status>=60:
+                log('status',summary=ledger.summary(),can_trade=not block and bridge_status=='ok',bridge=bridge_status,history_count=len(signals),newest_age_ms=now-newest['decision_at'] if newest else None,quote_ready=pool.ready())
+                last_status=time.monotonic()
+            if not block and bridge_status=='ok':
+                for s in valid:
+                    now=NOW()
+                    if not eligible(s,now):continue
+                    if ledger.reserve(s,now):
+                        last_attempt=time.monotonic()
+                        ledger.observed_outcome(s,'attempted')
+                        ledger.record(s,'attempt')
+                        log('signal',symbol=s['symbol'],exchange=s['exchange'],direction=s['direction'],decision_age_ms=now-s['decision_at'])
+                        task=asyncio.create_task(session(s,ledger,pool));break
+            await asyncio.sleep(.1)
+    finally:
+        if task is not None and not task.done():
+            task.cancel();await asyncio.gather(task,return_exceptions=True)
+        await pool.stop()
+        ledger.db.close()
+if __name__=='__main__':asyncio.run(main())

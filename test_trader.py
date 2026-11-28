@@ -1,5 +1,6 @@
 import unittest,tempfile,os
-from trader import eligible,plan,plan_checked,exit_plan,parse_quote,Ledger
+from trader import eligible,plan,plan_checked,exit_plan,parse_quote,Ledger,signal_shape
+from warm_quotes import subscription
 from bridge import extract
 N=1800000000000
 S=dict(exchange='binance',symbol='TESTUSDT',direction='up',signal_at=N-200,decision_at=N-100,price=100)
@@ -33,5 +34,15 @@ class Test(unittest.TestCase):
  def test_outcome(self):
   with tempfile.TemporaryDirectory() as d:
    l=Ledger(os.path.join(d,'db'));l.record(S,'attempt');l.record(S,'spread');self.assertEqual(l.db.execute('SELECT outcome FROM outcomes').fetchall(),[('spread',)]);l.db.close()
+ def test_symbol_and_shape(self):
+  self.assertTrue(eligible(dict(S,symbol='XUSDT'),N));self.assertFalse(signal_shape(dict(S,price=10**400)));self.assertFalse(signal_shape(dict(S,decision_at=None)))
+ def test_subscriptions(self):
+  self.assertEqual(subscription('binance','TESTUSDT'),{'method':'SUBSCRIBE','params':['testusdt@bookTicker'],'id':1})
+  self.assertEqual(subscription('bybit','TESTUSDT')['args'],['orderbook.1.TESTUSDT'])
+ def test_observations(self):
+  with tempfile.TemporaryDirectory() as d:
+   l=Ledger(os.path.join(d,'db'));l.observe(S,N,'available');l.observe(S,N+1,'session_busy');l.observed_outcome(S,'attempted')
+   self.assertEqual(l.db.execute('SELECT reason FROM observations').fetchall(),[('attempted',)]);l.db.close()
 if __name__=='__main__':unittest.main()
+
 

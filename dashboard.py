@@ -41,9 +41,10 @@ def read_stats():
         try:
             runtime=conn.execute("SELECT value FROM diagnostics WHERE key='runtime'").fetchone()
             stats['runtime']=json.loads(runtime[0]) if runtime else {}
-            stats['outcomes']=[dict(r) for r in conn.execute('SELECT outcome,count(*) AS n FROM outcomes GROUP BY outcome')]
+            stats['outcomes']=[dict(r) for r in conn.execute('SELECT outcome,count(*) AS n FROM outcomes WHERE at>=? GROUP BY outcome',(int(time.time()*1000)-7*86400000,))]
+            stats['observations']=[dict(r) for r in conn.execute('SELECT reason,count(*) AS n FROM observations WHERE at>=? GROUP BY reason',(int(time.time()*1000)-7*86400000,))]
         except sqlite3.OperationalError:
-            stats['runtime']={};stats['outcomes']=[]
+            stats['runtime']={};stats['outcomes']=[];stats['observations']=[]
     return stats, rows
 
 def render():
@@ -59,6 +60,8 @@ def render():
         ]
         runtime=s['runtime']; now=int(time.time()*1000); heartbeat=runtime.get('at',0); newest=runtime.get('newest') or {}
         metrics.extend([('Стан бота','Активний' if 0<=now-heartbeat<=25000 else 'Немає свіжих даних'),('Hunter Bridge',runtime.get('bridge_status','—')),('Сигналів в історії',runtime.get('history_count','—')),('Свіжі на момент перевірки',runtime.get('fresh_count','—')),('Останній сигнал',newest.get('symbol','—')),('Час рішення UTC',timestamp(newest.get('decision_at'))),('Спроби за 7 днів',sum(x['n'] for x in s['outcomes']))])
+        ready=runtime.get('quote_ready',{})
+        metrics.extend([('Binance WS','Готовий' if ready.get('binance') else 'Немає резерву'),('Bybit WS','Готовий' if ready.get('bybit') else 'Немає резерву'),('Нові сигнали (7 днів)',sum(x['n'] for x in s['observations'])),('Блокування',runtime.get('block_reason') or '—')])
         notice = 'Нові входи заблоковано: є невизначений вихід.' if s['unresolved'] else 'Тільки завершені угоди з відомим результатом враховано в PnL. Стан процесу перевіряється через Docker.'
         cards = ''.join(f'<div class="metric"><small>{esc(k)}</small><strong>{esc(v)}</strong></div>' for k,v in metrics)
         rows = []
@@ -72,6 +75,7 @@ def render():
             rows.append('<tr>'+''.join(f'<td>{esc(v)}</td>' for v in values)+'</tr>')
         table = '<div class="scroll"><table><thead><tr>' + ''.join(f'<th>{h}</th>' for h in ('Час UTC','Біржа','Монета','Сторона','Вхід','SL','TP','Вихід','Причина','PnL USDT')) + '</tr></thead><tbody>' + (''.join(rows) or '<tr><td colspan="10">Угод ще немає.</td></tr>') + '</tbody></table></div>'
         table += '<h2>Результати спроб (7 днів)</h2><p>'+esc(' · '.join(str(x['outcome'])+': '+str(x['n']) for x in s['outcomes']) or 'Спроб ще немає.')+'</p>'
+        table += '<h2>Спостережені сигнали (7 днів)</h2><p>'+esc(' · '.join(str(x['reason'])+': '+str(x['n']) for x in s['observations']) or 'Нових сигналів ще немає.')+'</p>'
         status = 200
     except (sqlite3.Error, ValueError, KeyError, TypeError, OverflowError, OSError):
         notice = 'База угод поки недоступна. Перевірте запуск торгового контейнера.'

@@ -1,0 +1,66 @@
+"""At most one idle public socket per exchange. No market-wide subscriptions."""
+import asyncio
+import json
+import time
+import websockets
+from websockets.protocol import State
+
+URLS = {'binance':'wss://fstream.binance.com/public/ws',
+        'bybit':'wss://stream.bybit.com/v5/public/linear'}
+
+def subscription(exchange, symbol):
+    if exchange == 'binance':
+        return {'method':'SUBSCRIBE','params':[symbol.lower()+'@bookTicker'],'id':1}
+    return {'op':'subscribe','args':['orderbook.1.'+symbol]}
+
+async def connect(url, timeout=3):
+    return await websockets.connect(url,open_timeout=timeout,close_timeout=.2,
+                                    max_size=65536,max_queue=16,ping_interval=15,ping_timeout=10)
+
+class WarmPool:
+    def __init__(self):
+        self.slots = {}
+        self.tasks = []
+    def start(self):
+        self.tasks = [asyncio.create_task(self.maintain(e)) for e in URLS]
+    def ready(self):
+        return {e:e in self.slots and self.slots[e].state is State.OPEN for e in URLS}
+    def take(self,e):
+        ws=self.slots.pop(e,None)
+        if ws is not None and ws.state is State.OPEN:
+            return ws
+        return None
+    async def maintain(self,e):
+        delay=2
+        while True:
+            ws=None
+            try:
+                ws=await connect(URLS[e])
+                self.slots[e]=ws
+                delay=2
+                started=ping_at=time.monotonic()
+                while self.slots.get(e) is ws and ws.state is State.OPEN:
+                    await asyncio.sleep(.2)
+                    if self.slots.get(e) is not ws: break
+                    if e=='bybit' and time.monotonic()-ping_at>=18:
+                        # The idle connection has no subscriptions. Application-level heartbeat.
+                        await ws.send(json.dumps({'op':'ping'}))
+                        ping_at=time.monotonic()
+                        # Do not consume here: the socket may be transferred to session at any await.
+                        # Rotate after 5 pings to bound queued idle replies.
+                        if ping_at-started>=90: break
+                if self.slots.get(e) is not ws:
+                    ws=None
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                delay=min(30,delay*2)
+            finally:
+                if ws is not None and self.slots.get(e) is ws:
+                    self.slots.pop(e,None)
+                    try: await ws.close()
+                    except Exception: pass
+            await asyncio.sleep(delay)
+    async def stop(self):
+        for task in self.tasks:task.cancel()
+        await asyncio.gather(*self.tasks,return_exceptions=True)

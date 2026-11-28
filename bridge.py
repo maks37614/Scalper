@@ -20,7 +20,7 @@ def extract(raw, owner=''):
         if not isinstance(a,dict) or a.get('stage')!='impulse' or e.get('turnoverSource')!='observed_trades' or e.get('marketType')!='futures': continue
         if e.get('exchange') not in ('binance','bybit') or e.get('direction') not in ('up','down'): continue
         symbol=e.get('symbol','')
-        if not isinstance(symbol,str) or not re.fullmatch(r'[A-Z0-9]{2,32}USDT',symbol): continue
+        if not isinstance(symbol,str) or not re.fullmatch(r'[A-Z0-9]{1,32}USDT',symbol): continue
         at,decision,price=a.get('at'),e.get('decisionAt'),a.get('price')
         if type(at) is not int or type(decision) is not int or not 0<at<=decision or type(price) not in (int,float) or not math.isfinite(price) or price<=0: continue
         result.append(dict(exchange=e['exchange'],symbol=symbol,direction=e['direction'],signal_at=at,decision_at=decision,price=price))
