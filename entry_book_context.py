@@ -66,3 +66,49 @@ def corridor(book,quote,sign,windows,hurdle):
                 opposing_25bps_usd=band(ahead,25),opposing_50bps_usd=band(ahead,50),
                 opposing_horizon_usd=total,support_10bps_usd=band(behind,10),
                 aggressive_usd_per_second=pace,near_flow_ratio=near_ratio,path_flow_ratio=path_ratio)
+
+
+def capture_depth(book,quote):
+    """Immutable bounded snapshot, with matching sequence and exchange time."""
+    if book is None or book.at!=quote[0] or book.seq!=quote[5]:return None
+    return (quote[0],quote[5],(quote[1]+quote[2])/2,tuple(book.side(True)),tuple(book.side(False)))
+
+
+def depth_dynamics(previous,current,sign,pace):
+    """Changes at fixed prices in overlapping visible bands, not order attribution."""
+    out=dict(label='unavailable',coverage='unknown')
+    if previous is None or current is None:return out
+    at,seq,mid,asks,bids=previous
+    bt,bs,newmid,na,nb=current
+    dt=bt-at
+    if not 50<=dt<=300 or bs<=seq:return out
+    def compare(before,after,direction):
+        if not before or not after:return None
+        lo=max(min(p for p,_ in before),min(p for p,_ in after))
+        hi=min(max(p for p,_ in before),max(p for p,_ in after))
+        old=dict(before);new=dict(after)
+        # Missing levels count only strictly inside both observed price ranges.
+        prices=[p for p in old.keys()|new.keys() if 0<=direction*(p/newmid-1)*10000<=10+1e-9
+                and (lo<p<hi or (lo<=p<=hi and p in old and p in new))]
+        if len(prices)<2:return None
+        base=math.fsum(p*old.get(p,0.) for p in prices)
+        added=math.fsum(p*max(0.,new.get(p,0.)-old.get(p,0.)) for p in prices)
+        removed=math.fsum(p*max(0.,old.get(p,0.)-new.get(p,0.)) for p in prices)
+        return dict(prices=len(prices),before_usd=base,after_usd=base+added-removed,added_usd=added,removed_usd=removed)
+    opposing=compare(asks if sign==1 else bids,na if sign==1 else nb,sign)
+    support=compare(bids if sign==1 else asks,nb if sign==1 else na,-sign)
+    move=sign*(newmid/mid-1)*10000
+    out.update(interval_ms=dt,mid_move_bps=move,opposing=opposing,support=support)
+    if opposing is None or support is None:return out
+    out.update(coverage='overlap',label='stable_or_mixed')
+    # Use both absolute and relative thresholds; do not extrapolate a tiny flow interval.
+    flow=max(0.,pace)*dt/1000
+    out['reference_flow_usd']=flow
+    added=opposing['added_usd'];removed=opposing['removed_usd']
+    if added-removed>=max(20000.,2*flow,.5*opposing['before_usd']) and move<2:
+        out['label']='opposing_build'
+    elif support['removed_usd']-support['added_usd']>=max(20000.,2*flow,.5*support['before_usd']) and move<=0:
+        out['label']='support_withdrawal'
+    elif removed-added>=max(10000.,.4*opposing['before_usd']):
+        out['label']='opposing_reduced_with_progress' if move>=1 else 'opposing_reduced_unconfirmed'
+    return out

@@ -21,6 +21,7 @@ from risk_budget import INITIAL,RISK,minimum_budget,daily_budget
 from reverse_trade import reverse_plan, reverse_net_exit
 from paper_execution import RuleCache,setting,order_qty,ioc,apply_entry,net_pnl,entry_limit
 from impulse_quality import entry_gate
+from entry_book_context import capture_depth
 from market_universe import admitted as universe_admitted
 
 NOW=lambda:int(time.time()*1000)
@@ -38,7 +39,7 @@ EXIT_DELAY=setting('SCALPER_EXIT_DELAY_MS',100,0,1000)
 IOC_TOLERANCE=setting('SCALPER_IOC_TOLERANCE_BPS',50,1,1000)/10000
 FEES={e:setting('SCALPER_'+e.upper()+'_TAKER_FEE',FEE,0,.01) for e in (('binance',) if BINANCE_ONLY else ('binance','bybit'))}
 RULES=RuleCache()
-STRATEGY_LABEL=('quality_exec_corridor_'+STRATEGY if EXECUTION else 'quality_corridor_'+STRATEGY) if QUALITY else ('reverse_exec_net30_30_'+STRATEGY if EXECUTION else 'reverse_market_net30_30_'+STRATEGY if REVERSE else STRATEGY)
+STRATEGY_LABEL=('quality_exec_dynamics_'+STRATEGY if EXECUTION else 'quality_dynamics_'+STRATEGY) if QUALITY else ('reverse_exec_net30_30_'+STRATEGY if EXECUTION else 'reverse_market_net30_30_'+STRATEGY if REVERSE else STRATEGY)
 FLOW_EXIT=os.getenv('SCALPER_FLOW_EXIT','0')=='1'
 DEPTH=os.getenv('SCALPER_DEPTH','0')=='1'
 SHADOW=os.getenv('SCALPER_SHADOW','1')=='1'
@@ -277,7 +278,7 @@ async def session(s,ledger,pool=None):
     p=None; opened=False; finalized=False; ws=None; best=worst=None; opened_monotonic=None; latched=None; depth_deadline=None; exit_state={}; flow=None; flow_task=None; flow_evidence=None
     started=time.monotonic(); trace={}; exchange=s['exchange']; symbol=s['symbol']
     fee=FEES[exchange] if EXECUTION else FEE;rule=RULES.get(exchange,symbol) if EXECUTION else None
-    exit_arrival=None;exit_trigger_at=None;quality_evidence=None;limit=None
+    exit_arrival=None;exit_trigger_at=None;quality_evidence=None;limit=None;previous_depth=None
     route='cold';book=DepthBook(exchange,symbol) if DEPTH else None;depth_evidence=None;liquidity=None;impulse=None;opposing=None;support=None;shadow=None;risk_shadow=None;capture=None;position_audit=None;capture_end='observation_end'
     def quote_from(msg):return book.update(msg) if book is not None else parse_quote(exchange,symbol,msg)
     def choose_exit(q,elapsed):
@@ -313,6 +314,22 @@ async def session(s,ledger,pool=None):
                 now=NOW()
                 return fresh(q[0],now,250 if QUALITY else 1000) and q[0]>=s['signal_at']-250
             ws,q,route=await acquire(exchange,symbol,pool,time.monotonic()+min(1,remaining),connect,subscription,entry_parse,accept,DEPTH,trace=trace)
+            if QUALITY and book is not None:
+                previous_depth=capture_depth(book,q)
+                # Spend at most 120ms and reserve 40ms of the original admission deadline.
+                left=min(.12,max(0.,admission_timeout.when()-time.monotonic()-.04))
+                if left>=.05:
+                    sample_started=time.monotonic()
+                    try:
+                        async with asyncio.timeout(left):
+                            while True:
+                                candidate=quote_from(json.loads(await ws.recv()))
+                                if candidate is None:continue
+                                q=candidate
+                                if fresh(q[0],NOW(),250) and q[0]-previous_depth[0]>=50:break
+                    except TimeoutError:pass
+                    trace['depth_sample_wait_ms']=round((time.monotonic()-sample_started)*1000,2)
+                trace['depth_sample_interval_ms']=q[0]-previous_depth[0] if previous_depth else None
             current,status,_=read_signals(NOW())
             now=NOW()
             if status!='ok' or not any(signal_shape(x) and ident(x)==ident(s) and x==s for x in current):
@@ -334,7 +351,7 @@ async def session(s,ledger,pool=None):
                         ledger.record(s,'quality_entry_limit_depth',evidence(q,NOW(),p));return
                     old_entry=p['entry'];p.update(entry=preview['price'],entry_fill=preview,stop=p['stop']/old_entry*preview['price'],target=p['target']/old_entry*preview['price'])
                 available_exit=ioc(q,book,p['sign']==-1,p['qty'],rule,SLIP,IOC_TOLERANCE) if EXECUTION else None
-                rejection,quality_evidence=entry_gate(s,q,NOW(),p,fee,SLIP,book,available_exit,EXECUTION)
+                rejection,quality_evidence=entry_gate(s,q,NOW(),p,fee,SLIP,book,available_exit,EXECUTION,previous_depth=previous_depth)
                 if rejection:
                     ledger.record(s,rejection,evidence(q,NOW(),p));log('quality_reject',symbol=symbol,reason=rejection);return
                 p.update(strategy=STRATEGY_LABEL,base_strategy=STRATEGY,quality_version=1,fee=fee,planned_risk=p['qty']*(abs(p['entry']-p['stop']*(1-p['sign']*SLIP))+fee*(p['entry']+p['stop']*(1-p['sign']*SLIP))))

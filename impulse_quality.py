@@ -2,7 +2,7 @@
 import math
 from statistics import median
 from entry_potential import evaluate as potential
-from entry_book_context import evaluate as book_context, corridor
+from entry_book_context import evaluate as book_context, corridor, depth_dynamics, capture_depth
 
 VERSION=1
 REASONS=('history','weak_move','weak_delta','weak_pace','micro_missing','micro_stall','opposite_flow','retracing','weakening','inefficient','late_chase','live_flow','extended_impulse','quote_reversal','book_missing','opposing_wall','exit_depth','below_cost','bad_evidence')
@@ -139,7 +139,7 @@ def still_valid(signal,tape,at,price):
     return None
 
 
-def entry_gate(signal,q,now,position,fee,slip,book,ioc_exit=None,require_ioc=False):
+def entry_gate(signal,q,now,position,fee,slip,book,ioc_exit=None,require_ioc=False,previous_depth=None):
     quality=signal.get('quality')
     evidence=dict(version=VERSION,accepted=False)
     def reject(reason):
@@ -174,6 +174,9 @@ def entry_gate(signal,q,now,position,fee,slip,book,ioc_exit=None,require_ioc=Fal
     if progress*100<1.05*hurdle:return reject('quality_below_cost')
     path=corridor(book,q,sign,windows,hurdle)
     evidence['corridor']=path
+    dynamics=depth_dynamics(previous_depth,capture_depth(book,q),sign,path['aggressive_usd_per_second'])
+    evidence['depth_dynamics']=dynamics
     if path['label']=='opposing_barrier':return reject('quality_opposing_barrier')
+    if dynamics['label'] in ('opposing_build','support_withdrawal'):return reject('quality_'+dynamics['label'])
     evidence.update(accepted=True,reason='accepted')
     return None,evidence

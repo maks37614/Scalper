@@ -425,6 +425,10 @@ def render_trade(trade_id):
             path=((entry_evidence.get('quality') or {}).get('entry') or {}).get('corridor') or {}
             if path:
                 details.extend([('Опір стакана',path.get('label','—')),('Покриття стакана',path.get('coverage','—')),('Видима глибина bps',number(path.get('visible_extent_bps'))),('Горизонт перевірки bps',number(path.get('horizon_bps'))),('Опір 0,10% USDT',money(path.get('opposing_10bps_usd'))),('Опір 0,25% USDT',money(path.get('opposing_25bps_usd'))),('Опір 0,50% USDT',money(path.get('opposing_50bps_usd'))),('Спрямований потік USDT/с',money(path.get('aggressive_usd_per_second'))),('Опір / потік',number(path.get('path_flow_ratio')))])
+            dynamics=((entry_evidence.get('quality') or {}).get('entry') or {}).get('depth_dynamics') or {}
+            if dynamics:
+                opposing=dynamics.get('opposing') or {};support=dynamics.get('support') or {}
+                details.extend([('Динаміка стакана',dynamics.get('label','—')),('Інтервал знімків мс',number(dynamics.get('interval_ms'))),('Додано опору USDT',money(opposing.get('added_usd'))),('Зменшено опору USDT',money(opposing.get('removed_usd'))),('Зменшено підтримки USDT',money(support.get('removed_usd'))),('Зміна ціни bps',number(dynamics.get('mid_move_bps')))])
         if p.get('reverse_net_levels'):
             trigger=depth_data.get('net_trigger') or {}
             details.extend([('Ціль чистого PnL %','+0,30'),('Стоп чистого PnL %','−0,30'),('SL / TP','Орієнтовні котирування; рішення за чистим PnL'),('PnL на момент сигналу виходу %',number(trigger.get('net_pct'),4)),('Джерело оцінки виходу',trigger.get('source','—'))])
