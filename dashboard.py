@@ -6,6 +6,7 @@ import time
 from contextlib import closing
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from performance import read_performance, chart_svg
 
 DB = 'file:/data/trader.sqlite3?mode=ro'
 
@@ -34,6 +35,7 @@ def read_stats():
             coalesce(-sum(CASE WHEN net<0 THEN net END),0) AS loss
             FROM trades
         """).fetchone())
+        stats['performance']=read_performance(conn)
         stats['strategies']=[dict(r) for r in conn.execute("SELECT coalesce(json_extract(position,'$.strategy'),'fixed') AS mode,count(*) AS n,coalesce(sum(net),0) AS net,coalesce(sum(net IS NOT NULL),0) AS resolved FROM trades GROUP BY mode")]
         rows = [dict(r) for r in conn.execute("""
             SELECT id, signal, position, opened, closed, reason, exit, net
@@ -108,6 +110,8 @@ def render():
             ('Profit Factor', number(s['gain']/s['loss']) if s['loss'] else '—'),
             ('Невизначені виходи', s['unresolved']),
         ]
+        perf=s['performance']
+        metrics.extend([('Max Drawdown USDT',number(perf['max_dd_usd'])),('Max Drawdown %',number(perf['max_dd_pct'])),('Expectancy USDT / угода',number(perf['expectancy'],4)),('Середній виграш USDT',number(perf['avg_win'])),('Середній збиток USDT',number(perf['avg_loss'])),('Payoff Ratio',number(perf['payoff'])),('Нульові результати',perf['flat']),('Збитки після витрат',perf['cost_losses'])])
         runtime=s['runtime']; now=int(time.time()*1000); heartbeat=runtime.get('at',0); newest=runtime.get('newest') or {}
         metrics.extend([('Стан бота','Активний' if 0<=now-heartbeat<=6000 else 'Немає свіжих даних'),('Hunter Bridge',runtime.get('bridge_status','—')),('Сигналів в історії',runtime.get('history_count','—')),('Свіжі на момент перевірки',runtime.get('fresh_count','—')),('Останній сигнал',newest.get('symbol','—')),('Час рішення UTC',timestamp(newest.get('decision_at'))),('Спроби за 7 днів',sum(x['n'] for x in s['outcomes']))])
         metrics.append(('Режим стратегії',runtime.get('strategy','—')))
@@ -135,6 +139,9 @@ def render():
         table += '<h2>Результати окремо за режимами</h2><p>'+esc(' · '.join(str(x['mode'])+': '+str(x['resolved'])+'/'+str(x['n'])+' угод з відомим PnL, '+number(x['net'])+' USDT' for x in s['strategies']) or 'Угод ще немає.')+'</p>'
         def audit_table(headers, data):
             return '<div class="scroll"><table><thead><tr>'+''.join('<th>'+esc(h)+'</th>' for h in headers)+'</tr></thead><tbody>'+(''.join('<tr>'+''.join('<td>'+esc(v)+'</td>' for v in row)+'</tr>' for row in data) or '<tr><td colspan="'+str(len(headers))+'">Даних ще немає.</td></tr>')+'</tbody></table></div>'
+        table += '<h2>Збиткові угоди за причиною виходу</h2><p>Групування за фактичним тригером виходу, не доведена причина руху ринку. Збитки після витрат: не від’ємний PnL за модельними цінами входу/виходу до відрахувань, але від’ємний чистий PnL.</p>'
+        table += audit_table(('Тригер','Збиткові угоди','Сумарний PnL USDT'),[(k,v['count'],number(v['net'])) for k,v in sorted(perf['loss_reasons'].items())])
+        table += '<p>Сумарний PnL угод, що стали збитковими після витрат: '+esc(number(perf['cost_loss_net']))+' USDT.</p>'
         table += '<h2>Якість входу за 7 днів</h2><p>Лише спостережені демоугоди; групи не є контрольованим A/B тестом. Невизначені виходи не враховуються в середньому PnL.</p>'
         table += audit_table(('Стратегія','Модель','Вихід за потоком','Вік рішення мс','Угоди','Відомий PnL','Сер. PnL USDT','Win rate %','Сер. відхилення bps'),[(r['strategy'],r['fill_model'],r['flow_exit'],r['age_band'],r['n'],r['resolved'],number(r['mean_net']),number(100*r['wins']/r['resolved']) if r['resolved'] else '—',number(r['drift'])) for r in s['entry_groups']])
         table += '<h2>Відхилені входи з отриманою ціною (7 днів)</h2>'
@@ -142,17 +149,18 @@ def render():
         table += '<h2>Паралельні сценарії виходу (7 днів)</h2><p>Однаковий прийнятий вхід і розмір позиції. Не окремі рахунки; ризик варіантів різний. Порівняння PnL лише на спільних сигналах, де всі 4 виходи відомі.</p>'
         table += audit_table(('Варіант','Сигнали','Відомі виходи','Очікують'),[(r['variant'],r['n'],r['resolved'],r['pending']) for r in s['shadow_coverage']])
         table += audit_table(('Варіант','Спільні угоди','PnL USDT','Сер. PnL USDT','Win rate %'),[(r['variant'],r['n'],number(r['net']),number(r['mean_net']),number(100*r['wins']/r['n'])) for r in s['shadow']])
+        curve='<h2>Реалізований демобаланс</h2><p>До 200 останніх завершених угод. Просадка розрахована за всією історією відомих виходів; внутрішньопозиційна просадка та невідомі результати не враховані.</p>'+chart_svg(perf['curve'])
         status = 200
     except (sqlite3.Error, ValueError, KeyError, TypeError, OverflowError, OSError):
         notice = 'База угод поки недоступна. Перевірте запуск торгового контейнера.'
-        cards = table = ''
+        cards = table = curve = ''
         status = 503
     body = '''<!doctype html><html lang="uk"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="10">
 <title>h00k Scalper</title><style>
 :root{color-scheme:dark;font-family:system-ui,sans-serif}body{margin:0;background:#101319;color:#e7ebf1}main{max-width:1150px;margin:auto;padding:24px}header{display:flex;gap:12px;align-items:center;flex-wrap:wrap}h1{font-size:24px}span{color:#80d8c1;font-size:13px}p,small{color:#aab3c0}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:12px}.metric{border:1px solid #303743;background:#181d26;padding:16px;border-radius:10px;display:grid;gap:8px}strong{font-size:20px}.scroll{overflow:auto}table{width:100%;border-collapse:collapse;font-size:13px;white-space:nowrap}td,th{text-align:left;padding:12px 10px;border-bottom:1px solid #303743}th{color:#aab3c0}footer{color:#aab3c0;font-size:12px;margin-top:20px}
 </style></head><body><main><header><h1>h00k Scalper</h1><span>PAPER TRADING · READ ONLY</span></header>'''
-    body += '<p>'+esc(notice)+'</p><section class="grid">'+cards+'</section><h2>Останні угоди</h2>'+table
+    body += '<p>'+esc(notice)+'</p><section class="grid">'+cards+'</section>'+curve+'<h2>Останні угоди</h2>'+table
     body += '<footer>Демо-стратегії: fixed SL 0,30%; adaptive SL 0,15–0,50%. TP 0,90% · Ризик до 0,25%. Реальних ордерів немає. Оновлення кожні 10 секунд.</footer></main></body></html>'
     return status, body.encode('utf-8')
 
