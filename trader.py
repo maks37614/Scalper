@@ -21,6 +21,7 @@ from risk_budget import INITIAL,RISK,minimum_budget,daily_budget
 from reverse_trade import reverse_plan, reverse_net_exit
 from paper_execution import RuleCache,setting,order_qty,ioc,apply_entry,net_pnl,entry_limit
 from impulse_quality import entry_gate
+from entry_score import selection_key
 from entry_book_context import capture_depth, hot_pair_usable
 from entry_trade_match import read_tape
 from market_universe import admitted as universe_admitted
@@ -587,7 +588,8 @@ async def main():
                 task.result();task=None
             signals,bridge_status,bridge_at,source_meta,bridge_seen=read_snapshot(NOW());now=NOW()
             pool.update_hot(source_meta.get('binance_hot_hints',source_meta.get('binance_hot_hint')) if bridge_status=='ok' else None)
-            valid=sorted((s for s in signals if eligible(s,now)),key=lambda s:(s.get('scanner_rank',0) if pos(s.get('scanner_rank')) else 0,s['decision_at']),reverse=True)
+            hot=pool.hot_ready() if QUALITY else ()
+            valid=sorted((s for s in signals if eligible(s,now)),key=lambda s:selection_key(s,now,hot,QUALITY),reverse=True)
             newest=max(signals,key=lambda s:s['decision_at'],default=None)
             block=idle_gate.get(ledger,now,time.monotonic(),bool(valid),task is not None)
             rules_ready=RULES.status() if EXECUTION else {}

@@ -5,6 +5,7 @@ from entry_potential import evaluate as potential
 from entry_book_context import evaluate as book_context, corridor, depth_dynamics, capture_depth
 from entry_trade_match import match as match_trades, repeated_refill
 from adaptive_entry import movement_threshold
+from entry_score import flow_score,entry_score
 
 VERSION=1
 REASONS=('history','weak_move','weak_delta','weak_pace','micro_missing','micro_stall','opposite_flow','retracing','weakening','inefficient','late_chase','live_flow','extended_impulse','quote_reversal','book_missing','opposing_wall','exit_depth','below_cost','bad_evidence')
@@ -117,6 +118,7 @@ def assess(signal,rows,micro_rows,at,price):
     if route=='flow_5s' and ctx.get('label') in ('weakening','stall_candidate'):return reject('weakening')
     out.update(accepted=True,reason='accepted',confirmation_price=price,
                rank=round(min(5,progress/floor)*30+sign*raw['deltaPct']*.25+min(10,recent['move']/.02)*3+recent['delta']*.15,4))
+    out['flow_score']=flow_score(out)
     return out,v
 
 
@@ -148,6 +150,7 @@ def entry_gate(signal,q,now,position,fee,slip,book,ioc_exit=None,require_ioc=Fal
     evidence=dict(version=VERSION,accepted=False)
     def reject(reason):
         evidence['reason']=reason
+        evidence['score']=entry_score(quality,evidence,signal['signal_at'],q[0],now)
         return reason,evidence
     if not isinstance(quality,dict) or quality.get('version')!=VERSION or quality.get('accepted') is not True:return reject('quality_bad_evidence')
     progress=quality.get('progress_pct')
@@ -190,4 +193,5 @@ def entry_gate(signal,q,now,position,fee,slip,book,ioc_exit=None,require_ioc=Fal
     if matched['label']=='absorption_candidate':return reject('quality_absorption_candidate')
     if evidence['iceberg']['label']=='repeated_refill_candidate':return reject('quality_repeated_refill_candidate')
     evidence.update(accepted=True,reason='accepted')
+    evidence['score']=entry_score(quality,evidence,signal['signal_at'],q[0],now)
     return None,evidence

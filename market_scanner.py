@@ -20,6 +20,7 @@ from market_universe import Universe,volume_trade,MIN_24H,TICKER_TTL
 from entry_trade_match import CandidateTape,publish_tape,MAX_ROWS
 from rejection_audit import RejectionAudit
 from feed_watchdog import FeedWatchdog
+from entry_score import selection_key
 from websockets.exceptions import WebSocketException
 import websockets
 
@@ -151,7 +152,7 @@ class Tape:
                     self.rejected_context=dict(direction=candidate['direction'],route=candidate['scanner_route'],**{k:quality[k] for k in ('progress_pct','move_floor_pct','delta_pct','pace_ratio','adaptive_threshold','early_relaxation_used') if k in quality})
                     # Retry only after a short bounded pause instead of blocking a fresh impulse for 15s.
                     self.last_signal=now-14500;return None
-                candidate.update(quality=quality,volatility=vol,scanner_rank=quality['rank'],window_reference_price=candidate['price'],price=price)
+                candidate.update(quality=quality,volatility=vol,scanner_rank=quality['flow_score']['score'],window_reference_price=candidate['price'],price=price)
         return candidate
 
     def make_signal(self,w,at,now,exchange,symbol,price,route):
@@ -407,7 +408,7 @@ class Scanner:
             elif self.universe is not None and self.universe.evidence(k[1],now) is None:self.withdraw(k,'universe_unavailable_or_low',now)
         for k in list(self.entry_tapes):
             if k not in self.candidates:self.entry_tapes.pop(k,None)
-        ordered=sorted(self.candidates.values(),key=lambda s:(s['scanner_rank'],s['decision_at']),reverse=True)
+        ordered=sorted(self.candidates.values(),key=lambda s:selection_key(s,now,quality=QUALITY),reverse=True)
         signals=ordered[:MAX_SIGNALS]
         # Bound snapshot bytes including the extra quality windows.
         while len(json.dumps(signals,separators=(',',':')).encode())>48000:signals.pop()
