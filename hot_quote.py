@@ -10,6 +10,27 @@ from quote_entry import close_socket
 HOT_LIMIT=4
 SYMBOL=re.compile(r'[A-Z0-9]{1,32}USDT\Z')
 
+def early_activity(tape,now):
+    """Prewarm-only evidence from two completed, non-overlapping 500ms windows."""
+    if not 0<=now-tape.last_at<=500:return None
+    micro=getattr(tape,'micro',None)
+    if micro is None:return None
+    end=tape.last_at//50
+    rows=micro.rows
+    recent=[r for r in rows if end-10<=r[0]<end]
+    prior=[r for r in rows if end-20<=r[0]<end-10]
+    if len(recent)<5 or len(prior)<5 or recent[-1][0]!=end-1 or prior[-1][0]!=end-11:return None
+    if recent[0][0]>end-9 or prior[0][0]>end-19:return None
+    buy=sum(r[3] for r in recent);sell=sum(r[4] for r in recent);usd=buy+sell
+    baseline=sum(r[3]+r[4] for r in prior)
+    n=sum(r[5] for r in recent);old_n=sum(r[5] for r in prior)
+    if usd<3000 or baseline<=0 or n<4 or old_n<3:return None
+    pace=usd/max(1000.,baseline);speed=n/old_n
+    delta=100*(buy-sell)/usd;move=100*(recent[-1][2]/prior[-1][2]-1)
+    if pace<2 or speed<1.25 or abs(delta)<50 or abs(move)<.03 or delta*move<=0:return None
+    return dict(pace=pace,delta=delta,move=move,score=min(60.,pace*8)+min(35.,abs(delta)*.35)+min(50.,abs(move)*100))
+
+
 def select_hints(tapes,now,eligible=None,limit=HOT_LIMIT):
     ranked=[]
     for (exchange,symbol),tape in tapes.items():
@@ -21,9 +42,10 @@ def select_hints(tapes,now,eligible=None,limit=HOT_LIMIT):
         count=sum(r[7] for r in rows)
         if usd<2000 or count<3:continue
         move=abs(rows[-1][2]/rows[0][1]-1)*100
-        if move<.04 and usd<10000:continue
+        early=early_activity(tape,now)
+        if move<.04 and usd<10000 and early is None:continue
         # Favor observed price activity over habitual large turnover.
-        score=min(100.,usd/2000)+2*min(100.,move*100)
+        score=min(100.,usd/2000)+2*min(100.,move*100)+(early['score'] if early else 0.)
         ranked.append((score,tape.last_at,symbol))
     return [r[2] for r in sorted(ranked,reverse=True)[:max(0,min(HOT_LIMIT,limit))]]
 

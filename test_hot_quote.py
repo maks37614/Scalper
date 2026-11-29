@@ -4,7 +4,7 @@ import unittest
 from collections import deque
 from types import SimpleNamespace
 from websockets.protocol import State
-from hot_quote import HotQuote,HotPool,select_hint,select_hints
+from hot_quote import HotQuote,HotPool,select_hint,select_hints,early_activity
 from quote_entry import acquire
 from depth_book import DepthBook
 from entry_book_context import capture_depth,hot_pair_usable
@@ -125,6 +125,20 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(sockets['BUSDT'].closed)
         self.assertTrue(sockets['AUSDT'].closed)
         await sockets['BUSDT'].close()
+    def test_early_activity_requires_direction_and_completed_history(self):
+        now=1800000000000;end=now//50
+        for sign in (-1,1):
+            rows=deque()
+            for i in range(20):
+                p=100+sign*max(0,i-9)*.005
+                usd=100 if i<10 else 500
+                rows.append([end-20+i,p,p,usd if sign==1 else 0,usd if sign==-1 else 0,1 if i<10 else 2,(end-20+i)*50+49])
+            tape=SimpleNamespace(last_at=now,micro=SimpleNamespace(rows=rows))
+            r=early_activity(tape,now)
+            self.assertIsNotNone(r);self.assertGreater(sign*r['delta'],0)
+            self.assertIsNone(early_activity(tape,now+501))
+            rows.pop()
+            self.assertIsNone(early_activity(tape,now))
     def test_eligible_hint_ranking(self):
         now=1800000000000
         def tape(usd,move):

@@ -18,6 +18,7 @@ from impulse_context import context
 from impulse_quality import assess as assess_quality, still_valid, REASONS as QUALITY_REASONS
 from market_universe import Universe,volume_trade,MIN_24H,TICKER_TTL
 from entry_trade_match import CandidateTape,publish_tape
+from rejection_audit import RejectionAudit
 from websockets.exceptions import WebSocketException
 import websockets
 
@@ -100,12 +101,12 @@ def trade_rows(exchange,msg,allowed):
 class Tape:
     # One bucket per observed second: [second, first, last, low, high, buy, sell, count, last_at].
     def __init__(self,quality=False):
-        self.quality=quality;self.quality_rejection=None
+        self.quality=quality;self.quality_rejection=None;self.rejected_context=None
         self.rows=deque(maxlen=61);self.last_at=0;self.last_id=None;self.started=0;self.last_signal=0
         self.micro=MicroTape() if MICRO or quality else None
 
     def push(self,at,price,usd,sign,event,now,exchange,symbol,allow_signal=True):
-        self.quality_rejection=None
+        self.quality_rejection=None;self.rejected_context=None
         if not 0<=now-at<=1500:return None
         if exchange=='binance' and self.last_id is not None and event<=self.last_id:return None
         if event==self.last_id:return None
@@ -141,6 +142,7 @@ class Tape:
                 quality,vol=assess_quality(candidate,self.rows,self.micro.rows,at,price)
                 if not quality['accepted']:
                     self.quality_rejection=quality['reason']
+                    self.rejected_context=dict(direction=candidate['direction'],route=candidate['scanner_route'],**{k:quality[k] for k in ('progress_pct','move_floor_pct','delta_pct','pace_ratio') if k in quality})
                     # Retry only after a short bounded pause instead of blocking a fresh impulse for 15s.
                     self.last_signal=now-14500;return None
                 candidate.update(quality=quality,volatility=vol,scanner_rank=quality['rank'],window_reference_price=candidate['price'],price=price)
@@ -210,7 +212,7 @@ class Scanner:
         self.catalogs={};self.shards={};self.tapes={};self.candidates={};self.entry_tapes={}
         self.changed=asyncio.Event()
         self.hints=[];self.hint_at=0
-        self.stale_log_at={}
+        self.stale_log_at={};self.rejection_audit=RejectionAudit();self.audit_at=0
         self.quality_rejected={k:0 for k in QUALITY_REASONS};self.detected=0;self.micro_counts={100:0,250:0,500:0};self.stale_events=0;self.reconnects=0;self.catalog_errors=0
 
     def withdraw(self,key,reason,now,trade_at=None,price=None):
@@ -246,7 +248,8 @@ class Scanner:
 
     def clear(self,exchange,symbols):
         for s in symbols:
-            self.tapes.pop((exchange,s),None);self.withdraw((exchange,s),'shard_reset',NOW())
+            now=NOW();self.tapes.pop((exchange,s),None);self.withdraw((exchange,s),'shard_reset',now)
+            self.rejection_audit.invalidate((exchange,s),'shard_reset',now)
             if self.universe is not None:self.universe.clear(s)
         self.changed.set()
 
@@ -281,12 +284,14 @@ class Scanner:
                             key=(exchange,s)
                             if not 0<=now-at<=1500:
                                 self.note_stale(scope,s,at,now,msg)
+                                self.rejection_audit.invalidate(key,'stale_trade',now)
                                 # A newer skipped trade breaks continuity; do not keep its candidate.
                                 tape=self.tapes.get(key)
                                 if tape is not None and at>tape.last_at:
                                     self.tapes.pop(key,None);self.withdraw(key,'stale_trade',now,at,price)
                                 continue
                             self.shards[scope]=(len(symbols),now)
+                            self.rejection_audit.update(key,at,price,event,now)
                             universe_evidence=None
                             if self.universe is not None:
                                 day=self.universe.daily(s,now)
@@ -298,6 +303,8 @@ class Scanner:
                             candidate=tape.push(at,price,usd,sign,event,now,exchange,s,self.universe is None or universe_evidence is not None)
                             if tape.quality_rejection:
                                 self.quality_rejected[tape.quality_rejection]+=1
+                                ctx=tape.rejected_context
+                                if ctx is not None:self.rejection_audit.start(key,tape.quality_rejection,1 if ctx['direction']=='up' else -1,at,price,now,event,ctx)
                                 self.withdraw(key,'quality_'+tape.quality_rejection,now,at,price)
                             prior=self.candidates.get(key)
                             if QUALITY and prior and at>=prior['signal_at'] and at==tape.last_at and event==tape.last_id:
@@ -363,6 +370,8 @@ class Scanner:
             await asyncio.sleep(15)
 
     def snapshot(self,now):
+        if now-self.audit_at>=1000:
+            self.rejection_audit.expire(now);self.audit_at=now
         for k,s in list(self.candidates.items()):
             if not live_candidate(s,now):self.withdraw(k,'expired',now)
             elif self.universe is not None and self.universe.evidence(k[1],now) is None:self.withdraw(k,'universe_unavailable_or_low',now)
@@ -384,7 +393,8 @@ class Scanner:
             meta[e+'_catalog']=self.catalogs.get(e,0)
             meta[e+'_subscribed']=sum(n for (exchange,_),(n,at) in self.shards.items() if exchange==e and 0<=now-at<=15000)
             meta[e+'_fresh']=sum(1 for (exchange,_),t in self.tapes.items() if exchange==e and 0<=now-t.last_at<=60000)
-        if now-self.hint_at>=800:
+        meta.update(audit_started=self.rejection_audit.started,audit_finished=self.rejection_audit.finished,audit_skipped=self.rejection_audit.skipped,audit_active=self.rejection_audit.count)
+        if now-self.hint_at>=200:
             allowed=(lambda s:self.universe.evidence(s,now) is not None) if self.universe is not None else None
             self.hints=select_hints(self.tapes,now,allowed);self.hint_at=now
         meta['binance_hot_hints']=self.hints
@@ -406,7 +416,7 @@ async def main():
         while True:
             scanner.changed.clear()
             signals,status,meta=scanner.snapshot(NOW())
-            signature=(status,tuple((s['exchange'],s['symbol'],s['signal_at']) for s in signals))
+            signature=(status,tuple((s['exchange'],s['symbol'],s['signal_at']) for s in signals),tuple(meta.get('binance_hot_hints',())))
             if signature!=previous or time.monotonic()-last>=.8:
                 seen=publish(path,signals,status,meta,seen);previous=signature;last=time.monotonic()
             if QUALITY and time.monotonic()-tape_last>=.05:
