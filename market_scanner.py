@@ -21,6 +21,7 @@ from entry_trade_match import CandidateTape,publish_tape,MAX_ROWS
 from rejection_audit import RejectionAudit
 from feed_watchdog import FeedWatchdog
 from entry_score import selection_key
+from adaptive_stop import local_pivot
 from websockets.exceptions import WebSocketException
 import websockets
 
@@ -153,6 +154,8 @@ class Tape:
                     # Retry only after a short bounded pause instead of blocking a fresh impulse for 15s.
                     self.last_signal=now-14500;return None
                 candidate.update(quality=quality,volatility=vol,scanner_rank=quality['flow_score']['score'],window_reference_price=candidate['price'],price=price)
+                pivot=local_pivot(self.rows,at,1 if candidate['direction']=='up' else -1)
+                if pivot is not None:candidate['stop_pivot']=pivot
         return candidate
 
     def make_signal(self,w,at,now,exchange,symbol,price,route):

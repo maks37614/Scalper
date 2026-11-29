@@ -22,6 +22,7 @@ from reverse_trade import reverse_plan, reverse_net_exit
 from paper_execution import RuleCache,setting,order_qty,ioc,apply_entry,net_pnl,entry_limit
 from impulse_quality import entry_gate
 from entry_score import selection_key
+from adaptive_stop import structural_distance
 from entry_book_context import capture_depth, hot_pair_usable
 from entry_trade_match import read_tape
 from market_universe import admitted as universe_admitted
@@ -41,7 +42,7 @@ EXIT_DELAY=setting('SCALPER_EXIT_DELAY_MS',100,0,1000)
 IOC_TOLERANCE=setting('SCALPER_IOC_TOLERANCE_BPS',50,1,1000)/10000
 FEES={e:setting('SCALPER_'+e.upper()+'_TAKER_FEE',FEE,0,.01) for e in (('binance',) if BINANCE_ONLY else ('binance','bybit'))}
 RULES=RuleCache()
-STRATEGY_LABEL=('quality_exec_tapematch_'+STRATEGY if EXECUTION else 'quality_tapematch_'+STRATEGY) if QUALITY else ('reverse_exec_net30_30_'+STRATEGY if EXECUTION else 'reverse_market_net30_30_'+STRATEGY if REVERSE else STRATEGY)
+STRATEGY_LABEL=('quality_exec_structural_'+STRATEGY if EXECUTION else 'quality_structural_'+STRATEGY) if QUALITY else ('reverse_exec_net30_30_'+STRATEGY if EXECUTION else 'reverse_market_net30_30_'+STRATEGY if REVERSE else STRATEGY)
 FLOW_EXIT=os.getenv('SCALPER_FLOW_EXIT','0')=='1'
 DEPTH=os.getenv('SCALPER_DEPTH','0')=='1'
 SHADOW=os.getenv('SCALPER_SHADOW','1')=='1'
@@ -104,6 +105,11 @@ def plan_checked(s,q,equity,now,risk_budget=None,mode='fixed',book=None,reverse=
     if abs(entry/s['price']-1)>.001: return None,'price_deviation'
     distance,source=stop_distance(mode,s.get('volatility'),spread)
     if distance is None:return None,source
+    stop_context=None
+    if mode=='adaptive' and isinstance(s.get('quality'),dict) and s['quality'].get('accepted') is True and book is not None:
+        distance,stop_context=structural_distance(s,q,book,sign,distance,spread)
+        if distance is None:return None,'structural_stop_excess'
+        if distance>stop_context['baseline']:source='structural_pivot'
     # Size against the maximum allowed entry price so walking the book cannot enlarge modeled risk.
     bound=s['price']*1.001 if book is not None else entry
     bound_stop=bound*(1-sign*distance)*(1-sign*SLIP)
@@ -121,7 +127,7 @@ def plan_checked(s,q,equity,now,risk_budget=None,mode='fixed',book=None,reverse=
         if fill['impact_bps']>5:return None,'depth_impact'
     elif qty>(aqty if sign==1 else bqty):return None,'entry_depth'
     stop=entry*(1-sign*distance);target=entry*(1+sign*TARGET)
-    return dict(entry=entry,stop=stop,target=target,qty=qty,sign=sign,opened_at=now,strategy=mode,stop_distance=distance,stop_source=source,fill_model='depth' if book else 'bbo',entry_fill=fill),None
+    return dict(entry=entry,stop=stop,target=target,qty=qty,sign=sign,opened_at=now,strategy=mode,stop_distance=distance,stop_source=source,stop_context=stop_context,fill_model='depth' if book else 'bbo',entry_fill=fill),None
 
 def exit_reason(p,q,now):
     sign=p['sign'];quote=q[1] if sign==1 else q[2]
@@ -299,7 +305,9 @@ async def session(s,ledger,pool=None):
     def evidence(q,now,position=None):
         result=assess(s,q,now,SLIP,position,book=book,fee=fee,reverse=REVERSE) or {}
         result['acquisition']=dict(trace,session_ms=round((time.monotonic()-started)*1000,2))
-        if QUALITY:result['quality']=dict(signal=s.get('quality'),entry=quality_evidence)
+        if QUALITY:
+            result['quality']=dict(signal=s.get('quality'),entry=quality_evidence)
+            if position is not None:result['stop_context']=position.get('stop_context')
         return result
     try:
         if QUALITY and not (isinstance(s.get('quality'),dict) and s['quality'].get('accepted') is True):
