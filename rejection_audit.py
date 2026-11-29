@@ -12,7 +12,7 @@ class RejectionAudit:
         self.tracks={};self.count=0;self.started=0;self.finished=0;self.skipped=0
         self.emit=emit if emit is not None else lambda row:print(json.dumps(row,allow_nan=False),flush=True)
 
-    def start(self,key,reason,sign,at,price,now,event,details=None):
+    def start(self,key,reason,sign,at,price,now,event,details=None,signal_id=None):
         if sign not in (-1,1) or not 0<=now-at<=1500 or not math.isfinite(price) or price<=0:return False
         rows=self.tracks.get(key,[])
         if self.count>=MAX_TRACKS or len(rows)>=PER_SYMBOL or any(now-r['decision_at']<5000 for r in rows):
@@ -21,6 +21,7 @@ class RejectionAudit:
                  reason=reason,trade_at=at,decision_at=now,reference_price=price,sign=sign,
                  last_at=at,last_id=event,points={},mfe_bps=0.,mae_bps=0.,samples=0)
         if details:row['quality']=details
+        if signal_id is not None:row['signal_id']=signal_id
         self.tracks.setdefault(key,[]).append(row);self.count+=1;self.started+=1
         return True
 
@@ -28,7 +29,7 @@ class RejectionAudit:
         self.tracks[key].remove(row);self.count-=1;self.finished+=1
         if not self.tracks[key]:self.tracks.pop(key)
         data={k:v for k,v in row.items() if k not in ('sign','last_id')}
-        data.update(event='rejected_move_audit',status=status,finished_at=now,
+        data.update(event='candidate_move_audit' if 'signal_id' in row else 'rejected_move_audit',status=status,finished_at=now,
                     missing_ms=[h for h in HORIZONS if str(h) not in row['points']],
                     price_basis='observed_public_trade_not_executable')
         self.emit(data)
@@ -44,6 +45,8 @@ class RejectionAudit:
         for row in list(rows):
             if at<row['last_at'] or event==row['last_id']:continue
             if key[0]=='binance' and type(event) is int and type(row['last_id']) is int and event<=row['last_id']:continue
+            if 'signal_id' in row and key[0]=='binance' and type(event) is int and type(row['last_id']) is int and event!=row['last_id']+1:
+                self.finish(key,row,'aggregate_id_gap',now);continue
             if at-row['last_at']>2000:
                 self.finish(key,row,'trade_gap',now);continue
             elapsed=at-row['trade_at']

@@ -10,7 +10,7 @@ import urllib.request
 from urllib.parse import urlencode
 from collections import deque
 from pathlib import Path
-from signal_diagnostics import first_seen
+from signal_diagnostics import first_seen,key as signal_key
 from fast_impulse import shock_window,live_candidate
 from activity_profile import profile,qualifies
 from micro_impulse import MicroTape
@@ -222,7 +222,7 @@ class Scanner:
         self.catalogs={};self.shards={};self.tapes={};self.candidates={};self.entry_tapes={}
         self.changed=asyncio.Event()
         self.hints=[];self.hint_at=0
-        self.stale_log_at={};self.rejection_audit=RejectionAudit();self.audit_at=0
+        self.stale_log_at={};self.rejection_audit=RejectionAudit();self.candidate_audit=RejectionAudit();self.audit_at=0
         self.watchdogs={};self.watchdog_reconnects=0;self.watchdog_stale_reconnects=0;self.watchdog_idle_reconnects=0;self.watchdog_mixed_reconnects=0
         self.quality_rejected={k:0 for k in QUALITY_REASONS};self.detected=0;self.micro_counts={100:0,250:0,500:0};self.stale_events=0;self.reconnects=0;self.catalog_errors=0
 
@@ -261,6 +261,7 @@ class Scanner:
         for s in symbols:
             now=NOW();self.tapes.pop((exchange,s),None);self.withdraw((exchange,s),'shard_reset',now)
             self.rejection_audit.invalidate((exchange,s),'shard_reset',now)
+            self.candidate_audit.invalidate((exchange,s),'shard_reset',now)
             if self.universe is not None:self.universe.clear(s)
         self.changed.set()
 
@@ -308,6 +309,7 @@ class Scanner:
                             if not 0<=now-at<=1500:
                                 self.note_stale(scope,s,at,now,msg)
                                 self.rejection_audit.invalidate(key,'stale_trade',now)
+                                self.candidate_audit.invalidate(key,'stale_trade',now)
                                 # A newer skipped trade breaks continuity; do not keep its candidate.
                                 tape=self.tapes.get(key)
                                 if tape is not None and at>tape.last_at:
@@ -315,6 +317,7 @@ class Scanner:
                                 continue
                             self.shards[scope]=(len(symbols),now)
                             self.rejection_audit.update(key,at,price,event,now)
+                            self.candidate_audit.update(key,at,price,event,now)
                             universe_evidence=None
                             if self.universe is not None:
                                 day=self.universe.daily(s,now)
@@ -340,6 +343,10 @@ class Scanner:
                                     active=CandidateTape(candidate);active.rows.extend(tape.recent_trades or ())
                                     self.entry_tapes[key]=active
                                 if universe_evidence is not None:candidate['universe']=universe_evidence
+                                if QUALITY:
+                                    q=candidate['quality'];ctx={k:q[k] for k in ('flow_score','progress_pct','move_floor_pct','delta_pct','pace_ratio','early_relaxation_used') if k in q}
+                                    ctx['route']=candidate['scanner_route']
+                                    self.candidate_audit.start(key,'scanner_accepted',1 if candidate['direction']=='up' else -1,at,price,now,event,ctx,signal_key(candidate))
                                 self.detected+=1
                                 if 'micro_window' in candidate:self.micro_counts[candidate['micro_window']['window_ms']]+=1
                                 self.candidates[key]=candidate
@@ -405,7 +412,7 @@ class Scanner:
 
     def snapshot(self,now):
         if now-self.audit_at>=1000:
-            self.rejection_audit.expire(now);self.audit_at=now
+            self.rejection_audit.expire(now);self.candidate_audit.expire(now);self.audit_at=now
         for k,s in list(self.candidates.items()):
             if not live_candidate(s,now):self.withdraw(k,'expired',now)
             elif self.universe is not None and self.universe.evidence(k[1],now) is None:self.withdraw(k,'universe_unavailable_or_low',now)
@@ -431,6 +438,7 @@ class Scanner:
         meta.update(watchdog_reconnects=self.watchdog_reconnects,watchdog_stale_reconnects=self.watchdog_stale_reconnects,watchdog_idle_reconnects=self.watchdog_idle_reconnects,watchdog_mixed_reconnects=self.watchdog_mixed_reconnects,
                     watchdog_shards={f'{e}:{i}':w.snapshot(mono) for (e,i),w in self.watchdogs.items()})
         meta.update(audit_started=self.rejection_audit.started,audit_finished=self.rejection_audit.finished,audit_skipped=self.rejection_audit.skipped,audit_active=self.rejection_audit.count)
+        meta.update(candidate_audit_started=self.candidate_audit.started,candidate_audit_finished=self.candidate_audit.finished,candidate_audit_skipped=self.candidate_audit.skipped,candidate_audit_active=self.candidate_audit.count)
         if now-self.hint_at>=200:
             allowed=(lambda s:self.universe.evidence(s,now) is not None) if self.universe is not None else None
             self.hints=select_hints(self.tapes,now,allowed);self.hint_at=now

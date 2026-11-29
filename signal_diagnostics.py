@@ -26,7 +26,7 @@ def sanitize_source(raw):
             out['binance_hot_hints']=list(dict.fromkeys(s for s in hints[:4] if isinstance(s,str) and re.fullmatch(r'[A-Z0-9]{1,32}USDT',s)))
         hint=raw.get('binance_hot_hint')
         if isinstance(hint,str) and re.fullmatch(r'[A-Z0-9]{1,32}USDT',hint):out['binance_hot_hint']=hint
-        for k in ('watchdog_reconnects','watchdog_stale_reconnects','watchdog_idle_reconnects','watchdog_mixed_reconnects','audit_started','audit_finished','audit_skipped','audit_active','binance_universe','universe_daily','universe_eligible','quality_enabled','quality_rejected','detected','overflow','reconnects','catalog_errors','stale_events','micro_enabled','micro_100','micro_250','micro_500','binance_catalog','binance_subscribed','binance_fresh','bybit_catalog','bybit_subscribed','bybit_fresh'):
+        for k in ('watchdog_reconnects','watchdog_stale_reconnects','watchdog_idle_reconnects','watchdog_mixed_reconnects','candidate_audit_started','candidate_audit_finished','candidate_audit_skipped','candidate_audit_active','audit_started','audit_finished','audit_skipped','audit_active','binance_universe','universe_daily','universe_eligible','quality_enabled','quality_rejected','detected','overflow','reconnects','catalog_errors','stale_events','micro_enabled','micro_100','micro_250','micro_500','binance_catalog','binance_subscribed','binance_fresh','bybit_catalog','bybit_subscribed','bybit_fresh'):
             v=raw.get(k)
             if type(v) is int and 0<=v<=10**12:out[k]=v
         if valid_time(raw.get('universe_ticker_at')):out['universe_ticker_at']=raw['universe_ticker_at']

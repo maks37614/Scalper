@@ -50,3 +50,4 @@
 !feed_watchdog.py
 !entry_score.py
 !adaptive_stop.py
+!candidate_report.py
