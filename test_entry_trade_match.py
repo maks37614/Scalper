@@ -1,7 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
-from entry_trade_match import CandidateTape,publish_tape,read_tape,match
+from entry_trade_match import CandidateTape,publish_tape,read_tape,match,repeated_refill
 
 N=1800000000000
 S=dict(exchange='binance',symbol='XUSDT',direction='up',signal_at=N-100)
@@ -69,6 +69,44 @@ class Tests(unittest.TestCase):
             self.assertEqual(match(a,b,sign,r,N,N+100)['wall_passage']['label'],'crossed_without_sufficient_trade_evidence')
             r[1][1]=8
             self.assertEqual(match(a,b,sign,r,N,N+100)['wall_passage']['label'],'unavailable')
+    def test_repeated_refill_both_directions(self):
+        for sign in (-1,1):
+            p=100.01 if sign==1 else 99.99
+            history=[(snap(sign,i,N+(i-1)*100,200),N+(i-1)*100) for i in (1,2,3)]
+            trades=[[N-10,1,p,100,sign],[N+50,2,p,18000,sign],[N+150,3,p,18000,sign],[N+210,4,p,100,sign]]
+            result=repeated_refill(history,sign,trades)
+            self.assertEqual(result['label'],'repeated_refill_candidate')
+            self.assertEqual(result['candidate']['matched_usd'],36000)
+            trades[2][4]=-sign
+            self.assertEqual(repeated_refill(history,sign,trades)['label'],'no_repeated_refill')
+    def test_repeated_refill_missing_gap_boundary_and_depletion(self):
+        p=100.01;history=[(snap(1,i,N+(i-1)*100,200),N+(i-1)*100) for i in (1,2,3)]
+        trades=[[N-10,1,p,100,1],[N+50,2,p,18000,1],[N+150,3,p,18000,1],[N+210,4,p,100,1]]
+        self.assertEqual(repeated_refill(history[:2],1,trades)['label'],'unavailable')
+        self.assertEqual(repeated_refill(history,1,trades[:-1])['label'],'unavailable')
+        bad=[r[:] for r in trades];bad[2][1]=5
+        self.assertEqual(repeated_refill(history,1,bad)['label'],'unavailable')
+        bad=[r[:] for r in trades];bad[2][0]=N+100
+        self.assertEqual(repeated_refill(history,1,bad)['label'],'unavailable')
+        history[-1]=(snap(1,3,N+200,50),N+200)
+        self.assertEqual(repeated_refill(history,1,trades)['label'],'no_repeated_refill')
+    def test_repeated_refill_gate(self):
+        from depth_book import DepthBook
+        from impulse_quality import assess,entry_gate
+        from test_impulse_quality import sample
+        for sign in (-1,1):
+            s,r,m=sample(sign);s['quality']=assess(s,r,m,N,s['price'])[0];s['price']=100.
+            s['quality']['windows']['500'].update(usd=50000,delta=100)
+            s['quality']['windows']['1000'].update(usd=100000,delta=100)
+            history=[(snap(sign,i,N+(i-1)*100,200),N+(i-1)*100) for i in (1,2,3)]
+            current=history[-1][0];p=100.01 if sign==1 else 99.99
+            trades=[[N-10,1,p,100,sign],[N+50,2,p,18000,sign],[N+150,3,p,18000,sign],[N+210,4,p,100,sign]]
+            book=DepthBook('binance','TESTUSDT')
+            q=book.update(dict(e='depthUpdate',s='TESTUSDT',E=N+200,T=N+200,u=3,b=[[str(p),str(v)] for p,v in current[4]],a=[[str(p),str(v)] for p,v in current[3]]))
+            position=dict(entry=(q[2] if sign==1 else q[1])*(1+sign*.0005),qty=2,sign=sign)
+            reason,e=entry_gate(s,q,N+220,position,.0006,.0005,book,previous_depth=history[1][0],tape_rows=trades,previous_transaction_at=N+100,depth_history=history)
+            self.assertEqual(reason,'quality_repeated_refill_candidate',e)
+            self.assertIsNone(entry_gate(s,q,N+220,position,.0006,.0005,book,previous_depth=history[1][0],tape_rows=trades,previous_transaction_at=N+100)[0])
     def test_buffer_and_identity(self):
         t=CandidateTape(S)
         for i in range(140):t.push(N+i,i,100.,100.,1)

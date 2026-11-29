@@ -279,9 +279,14 @@ async def session(s,ledger,pool=None):
     p=None; opened=False; finalized=False; ws=None; best=worst=None; opened_monotonic=None; latched=None; depth_deadline=None; exit_state={}; flow=None; flow_task=None; flow_evidence=None
     started=time.monotonic(); trace={}; exchange=s['exchange']; symbol=s['symbol']
     fee=FEES[exchange] if EXECUTION else FEE;rule=RULES.get(exchange,symbol) if EXECUTION else None
-    exit_arrival=None;exit_trigger_at=None;quality_evidence=None;limit=None;previous_depth=None;previous_transaction_at=None
+    exit_arrival=None;exit_trigger_at=None;quality_evidence=None;limit=None;previous_depth=None;previous_transaction_at=None;depth_history=[]
     route='cold';book=DepthBook(exchange,symbol) if DEPTH else None;depth_evidence=None;liquidity=None;impulse=None;opposing=None;support=None;shadow=None;risk_shadow=None;capture=None;position_audit=None;capture_end='observation_end'
     def quote_from(msg):return book.update(msg) if book is not None else parse_quote(exchange,symbol,msg)
+    def retain_depth(q):
+        if QUALITY and book is not None and q is not None:
+            snapshot=capture_depth(book,q)
+            if snapshot is not None:
+                depth_history.append((snapshot,book.transaction_at));del depth_history[:-3]
     def choose_exit(q,elapsed):
         if not p.get('reverse_net_levels'):
             return next_exit(p,q[1] if p['sign']==1 else q[2],elapsed,exit_state,fee,SLIP)
@@ -309,12 +314,13 @@ async def session(s,ledger,pool=None):
                 nonlocal book,parse_route,last_quote,previous_depth,previous_transaction_at
                 if attempt_route!=parse_route:
                     book=DepthBook(exchange,symbol) if DEPTH else None
-                    parse_route=attempt_route;last_quote=None;previous_depth=None;previous_transaction_at=None
+                    parse_route=attempt_route;last_quote=None;previous_depth=None;previous_transaction_at=None;depth_history.clear()
                 old=capture_depth(book,last_quote) if QUALITY and attempt_route=='hot' and book is not None and last_quote is not None else None
                 old_tx=book.transaction_at if old is not None else None
                 result=quote_from(msg)
                 if result is not None:
                     previous_depth=old;previous_transaction_at=old_tx;last_quote=result
+                    retain_depth(result)
                 return result
             def accept(q):
                 now=NOW()
@@ -336,7 +342,7 @@ async def session(s,ledger,pool=None):
                             while True:
                                 candidate=quote_from(json.loads(await ws.recv()))
                                 if candidate is None:continue
-                                q=candidate
+                                q=candidate;retain_depth(q)
                                 if fresh(q[0],NOW(),250) and q[0]-previous_depth[0]>=50:break
                     except TimeoutError:pass
                     trace['depth_sample_wait_ms']=round((time.monotonic()-sample_started)*1000,2)
@@ -363,7 +369,7 @@ async def session(s,ledger,pool=None):
                     old_entry=p['entry'];p.update(entry=preview['price'],entry_fill=preview,stop=p['stop']/old_entry*preview['price'],target=p['target']/old_entry*preview['price'])
                 available_exit=ioc(q,book,p['sign']==-1,p['qty'],rule,SLIP,IOC_TOLERANCE) if EXECUTION else None
                 tape_rows=read_tape(SIGNALS.with_name('entry_tape.json'),s,NOW()) if exchange=='binance' and previous_transaction_at is not None else None
-                rejection,quality_evidence=entry_gate(s,q,NOW(),p,fee,SLIP,book,available_exit,EXECUTION,previous_depth=previous_depth,tape_rows=tape_rows,previous_transaction_at=previous_transaction_at)
+                rejection,quality_evidence=entry_gate(s,q,NOW(),p,fee,SLIP,book,available_exit,EXECUTION,previous_depth=previous_depth,tape_rows=tape_rows,previous_transaction_at=previous_transaction_at,depth_history=depth_history)
                 if rejection:
                     ledger.record(s,rejection,evidence(q,NOW(),p));log('quality_reject',symbol=symbol,reason=rejection);return
                 p.update(strategy=STRATEGY_LABEL,base_strategy=STRATEGY,quality_version=1,fee=fee,planned_risk=p['qty']*(abs(p['entry']-p['stop']*(1-p['sign']*SLIP))+fee*(p['entry']+p['stop']*(1-p['sign']*SLIP))))

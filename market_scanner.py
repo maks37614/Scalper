@@ -17,7 +17,7 @@ from micro_impulse import MicroTape
 from impulse_context import context
 from impulse_quality import assess as assess_quality, still_valid, REASONS as QUALITY_REASONS
 from market_universe import Universe,volume_trade,MIN_24H,TICKER_TTL
-from entry_trade_match import CandidateTape,publish_tape
+from entry_trade_match import CandidateTape,publish_tape,MAX_ROWS
 from rejection_audit import RejectionAudit
 from websockets.exceptions import WebSocketException
 import websockets
@@ -104,6 +104,7 @@ class Tape:
         self.quality=quality;self.quality_rejection=None;self.rejected_context=None
         self.rows=deque(maxlen=61);self.last_at=0;self.last_id=None;self.started=0;self.last_signal=0
         self.micro=MicroTape() if MICRO or quality else None
+        self.recent_trades=deque(maxlen=MAX_ROWS) if quality else None
 
     def push(self,at,price,usd,sign,event,now,exchange,symbol,allow_signal=True):
         self.quality_rejection=None;self.rejected_context=None
@@ -114,8 +115,12 @@ class Tape:
         if self.last_at and at-self.last_at>10000:
             self.rows.clear();self.started=0
             if self.micro is not None:self.micro.rows.clear()
+            if self.recent_trades is not None:self.recent_trades.clear()
         if not self.started:self.started=at
         self.last_at=at;self.last_id=event
+        if self.recent_trades is not None and exchange=='binance':
+            self.recent_trades.append((at,event,price,usd,sign))
+            while self.recent_trades and self.recent_trades[0][0]<at-1000:self.recent_trades.popleft()
         second=at//1000;candidate=None
         if not self.rows or self.rows[-1][0]!=second:
             # Evaluate completed seconds only; no future trades enter the features.
@@ -313,7 +318,9 @@ class Scanner:
                                     self.withdraw(key,withdrawn,now,at,price);self.quality_rejected[withdrawn]+=1
                             if candidate:
                                 if key in self.candidates:self.withdraw(key,'replaced',now,at,price)
-                                if QUALITY and exchange=='binance':self.entry_tapes[key]=CandidateTape(candidate)
+                                if QUALITY and exchange=='binance':
+                                    active=CandidateTape(candidate);active.rows.extend(tape.recent_trades or ())
+                                    self.entry_tapes[key]=active
                                 if universe_evidence is not None:candidate['universe']=universe_evidence
                                 self.detected+=1
                                 if 'micro_window' in candidate:self.micro_counts[candidate['micro_window']['window_ms']]+=1

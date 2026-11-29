@@ -67,10 +67,10 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         now=int(time.time()*1000)
         def frame(seq,at,pu):
             return dict(e='depthUpdate',s='XUSDT',E=at,T=at,u=seq,pu=pu,b=[['99','2']],a=[['101','2']])
-        seed=frame(10,now-100,9);new=frame(11,now,10)
-        await ws.queue.put(json.dumps(seed))
+        older=frame(9,now-200,8);seed=frame(10,now-100,9);new=frame(11,now,10)
+        await ws.queue.put(json.dumps(older));await ws.queue.put(json.dumps(seed))
         for _ in range(100):
-            if h.ready():break
+            if h.ready() and len(h.slot['depth_seed'])==2:break
             await asyncio.sleep(.001)
         self.assertTrue(h.ready())
         class Pool:
@@ -88,9 +88,10 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         try:
             _,q,route=await acquire('binance','XUSDT',Pool(),time.monotonic()+1,connect,lambda *a:{},parse,accept,True,seed_hot=True)
             self.assertEqual((q[5],route,seen),(11,'hot',[11]))
-            self.assertTrue(hot_pair_usable(history[0],history[1],now-10,now+10))
-            self.assertFalse(hot_pair_usable(history[0],history[1],now+1,now+10))
-            self.assertFalse(hot_pair_usable(history[0],history[1],now-10,now+301))
+            self.assertEqual([x[1] for x in history],[9,10,11])
+            self.assertTrue(hot_pair_usable(history[1],history[2],now-10,now+10))
+            self.assertFalse(hot_pair_usable(history[1],history[2],now+1,now+10))
+            self.assertFalse(hot_pair_usable(history[1],history[2],now-10,now+301))
         finally:
             await task;await h.stop();await ws.close()
     def test_hot_pair_boundaries(self):

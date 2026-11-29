@@ -2,6 +2,7 @@
 import asyncio
 import json
 import re
+from collections import deque
 import time
 from websockets.protocol import State
 from quote_entry import close_socket
@@ -79,14 +80,17 @@ class HotQuote:
         stream='depth20@100ms' if self.depth else 'bookTicker'
         try:
             ws=await self.connector(f'wss://fstream.binance.com/public/ws/{symbol.lower()}@{stream}',3)
-            slot=dict(ws=ws,symbol=symbol,leased=False,received=None,depth_seed=None)
+            slot=dict(ws=ws,symbol=symbol,leased=False,received=None,depth_seed=deque(maxlen=2))
             self.slot=slot
             expected='depthUpdate' if self.depth else 'bookTicker'
             while True:
                 msg=json.loads(await asyncio.wait_for(ws.recv(),timeout=5))
                 if isinstance(msg,dict) and msg.get('e')==expected and msg.get('s')==symbol:
                     slot['received']=time.monotonic()
-                    if self.depth:slot['depth_seed']=msg
+                    if self.depth:
+                        history=slot['depth_seed']
+                        if history and (msg.get('pu')!=history[-1].get('u') or type(msg.get('u')) is not int or type(history[-1].get('u')) is not int or msg['u']<=history[-1]['u']):history.clear()
+                        history.append(msg)
                 await asyncio.sleep(0)
         except asyncio.CancelledError:raise
         except Exception:
@@ -108,7 +112,7 @@ class HotQuote:
         # exit before passing ownership; no cached quote is used for entry.
         slot['leased']=True;self.slot=None
         self.task.cancel()
-        ws=slot['ws'];seed=slot['depth_seed'] if with_seed else None
+        ws=slot['ws'];seed=list(slot['depth_seed']) if with_seed and slot['depth_seed'] else None
         try:
             await asyncio.gather(self.task,return_exceptions=True)
         except BaseException:

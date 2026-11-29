@@ -3,7 +3,7 @@ import math
 from statistics import median
 from entry_potential import evaluate as potential
 from entry_book_context import evaluate as book_context, corridor, depth_dynamics, capture_depth
-from entry_trade_match import match as match_trades
+from entry_trade_match import match as match_trades, repeated_refill
 from adaptive_entry import movement_threshold
 
 VERSION=1
@@ -143,7 +143,7 @@ def still_valid(signal,tape,at,price):
     return None
 
 
-def entry_gate(signal,q,now,position,fee,slip,book,ioc_exit=None,require_ioc=False,previous_depth=None,tape_rows=None,previous_transaction_at=None):
+def entry_gate(signal,q,now,position,fee,slip,book,ioc_exit=None,require_ioc=False,previous_depth=None,tape_rows=None,previous_transaction_at=None,depth_history=None):
     quality=signal.get('quality')
     evidence=dict(version=VERSION,accepted=False)
     def reject(reason):
@@ -182,9 +182,12 @@ def entry_gate(signal,q,now,position,fee,slip,book,ioc_exit=None,require_ioc=Fal
     evidence['depth_dynamics']=dynamics
     matched=match_trades(previous_depth,capture_depth(book,q),sign,tape_rows,previous_transaction_at,getattr(book,'transaction_at',None))
     evidence['trade_match']=matched
+    history=depth_history if depth_history and depth_history[-1][0]==capture_depth(book,q) else None
+    evidence['iceberg']=repeated_refill(history,sign,tape_rows)
     evidence['liquidity_path']=dict(bands=path['visible_path'],wall_passage=matched['wall_passage'])
     if path['label']=='opposing_barrier':return reject('quality_opposing_barrier')
     if dynamics['label'] in ('opposing_build','support_withdrawal'):return reject('quality_'+dynamics['label'])
     if matched['label']=='absorption_candidate':return reject('quality_absorption_candidate')
+    if evidence['iceberg']['label']=='repeated_refill_candidate':return reject('quality_repeated_refill_candidate')
     evidence.update(accepted=True,reason='accepted')
     return None,evidence

@@ -49,8 +49,9 @@ async def acquire(exchange,symbol,pool,deadline,connector,subscription,parse,acc
                 trace['phase']='quote'
                 if seed is not None:
                     # Only initialize historical book context. Never accept the seed as an entry quote.
-                    parse(seed,route)
-                    trace['hot_seed']=True
+                    seeds=seed[-2:] if isinstance(seed,list) else [seed]
+                    for frame in seeds:parse(frame,route)
+                    trace['hot_seed']=True;trace['hot_seed_frames']=len(seeds)
                 while True:
                     msg=json.loads(await ws.recv())
                     if isinstance(msg,dict) and (msg.get('success') is False or 'code' in msg and 'msg' in msg):raise RuntimeError('subscription rejected')
