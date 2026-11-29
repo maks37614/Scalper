@@ -67,7 +67,9 @@ class Universe:
         if self.ticker_at is None or not 0<=now-self.ticker_at<=TICKER_TTL:return None
         return self.volumes.get(symbol)
     def record(self,symbol,at,event,usd,now):
-        self.minutes.setdefault(symbol,MinuteVolume()).push(at,event,usd,now)
+        minute=self.minutes.get(symbol)
+        if minute is None:minute=self.minutes[symbol]=MinuteVolume()
+        minute.push(at,event,usd,now)
     def clear(self,symbol):
         self.minutes.pop(symbol,None)
     def evidence(self,symbol,now):

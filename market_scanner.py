@@ -219,7 +219,7 @@ class Scanner:
         self.changed=asyncio.Event()
         self.hints=[];self.hint_at=0
         self.stale_log_at={};self.rejection_audit=RejectionAudit();self.audit_at=0
-        self.watchdogs={};self.watchdog_reconnects=0;self.watchdog_stale_reconnects=0;self.watchdog_idle_reconnects=0
+        self.watchdogs={};self.watchdog_reconnects=0;self.watchdog_stale_reconnects=0;self.watchdog_idle_reconnects=0;self.watchdog_mixed_reconnects=0
         self.quality_rejected={k:0 for k in QUALITY_REASONS};self.detected=0;self.micro_counts={100:0,250:0,500:0};self.stale_events=0;self.reconnects=0;self.catalog_errors=0
 
     def withdraw(self,key,reason,now,trade_at=None,price=None):
@@ -280,7 +280,9 @@ class Scanner:
                         deadline=ack_deadline if watchdog is None else (watchdog.last_fresh if watchdog.last_fresh is not None else watchdog.started)+12
                         if watchdog is not None and watchdog.streak>=32 and watchdog.stale_since is not None:
                             deadline=min(deadline,watchdog.stale_since+2)
-                        raw=await asyncio.wait_for(ws.recv(),timeout=max(.001,min(12,deadline-time.monotonic())))
+                        # asyncio.timeout avoids creating a new recv task for every frame.
+                        async with asyncio.timeout(max(.001,min(12,deadline-time.monotonic()))):
+                            raw=await ws.recv()
                         msg=json.loads(raw)
                         if not isinstance(msg,dict):continue
                         if msg.get('success') is False or ('code' in msg and 'msg' in msg):raise ValueError('subscription rejected')
@@ -353,6 +355,7 @@ class Scanner:
                 if reason:
                     self.watchdog_reconnects+=1
                     if reason=='stale_burst':self.watchdog_stale_reconnects+=1
+                    elif reason=='mixed_stale':self.watchdog_mixed_reconnects+=1
                     else:self.watchdog_idle_reconnects+=1
                     print(json.dumps(dict(event='scanner_watchdog_reconnect',exchange=exchange,shard=index,reason=reason,backoff_seconds=delay,**watchdog.snapshot(mono))),flush=True)
                 print(json.dumps(dict(event='scanner_reconnect',exchange=exchange,shard=index,error=type(exc).__name__,backoff_seconds=delay)),flush=True)
@@ -421,7 +424,7 @@ class Scanner:
             meta[e+'_subscribed']=sum(n for (exchange,_),(n,at) in self.shards.items() if exchange==e and 0<=now-at<=15000)
             meta[e+'_fresh']=sum(1 for (exchange,_),t in self.tapes.items() if exchange==e and 0<=now-t.last_at<=60000)
         mono=time.monotonic()
-        meta.update(watchdog_reconnects=self.watchdog_reconnects,watchdog_stale_reconnects=self.watchdog_stale_reconnects,watchdog_idle_reconnects=self.watchdog_idle_reconnects,
+        meta.update(watchdog_reconnects=self.watchdog_reconnects,watchdog_stale_reconnects=self.watchdog_stale_reconnects,watchdog_idle_reconnects=self.watchdog_idle_reconnects,watchdog_mixed_reconnects=self.watchdog_mixed_reconnects,
                     watchdog_shards={f'{e}:{i}':w.snapshot(mono) for (e,i),w in self.watchdogs.items()})
         meta.update(audit_started=self.rejection_audit.started,audit_finished=self.rejection_audit.finished,audit_skipped=self.rejection_audit.skipped,audit_active=self.rejection_audit.count)
         if now-self.hint_at>=200:

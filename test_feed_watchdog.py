@@ -35,6 +35,28 @@ class Tests(unittest.TestCase):
         self.assertTrue(w.stable(30))
         w.observe(2000,30.1)
         self.assertFalse(w.stable(30.1))
+    def test_mixed_late_with_fresh_events(self):
+        w=FeedWatchdog(0)
+        for sec in range(3):
+            for i in range(30):w.observe(1800 if i%5 else 200,sec+i/30)
+        self.assertIsNone(w.reason(2.99))
+        self.assertEqual(w.reason(3),'mixed_stale')
+        self.assertEqual(w.snapshot(3)['recent_late_pct'],80)
+        self.assertEqual(w.snapshot(3)['recent_received'],90)
+    def test_mixed_requires_contiguous_and_sufficient_traffic(self):
+        for seconds,count in (([0,1,3],30),([0,1,2],20)):
+            w=FeedWatchdog(0)
+            for sec in seconds:
+                for i in range(count):w.observe(1800 if i%5 else 200,sec+i/count)
+            self.assertIsNone(w.reason(seconds[-1]+1))
+    def test_mixed_future_and_recovery(self):
+        for future in (False,True):
+            w=FeedWatchdog(0)
+            for sec in range(3):
+                for i in range(30):w.observe(-1 if future and i==1 else 1800 if i%5 else 200,sec+i/30)
+            self.assertEqual(w.reason(3),None if future else 'mixed_stale')
+            for i in range(30):w.observe(200,3+i/30)
+            self.assertIsNone(w.reason(4))
     def test_independent_connections(self):
         a,b=FeedWatchdog(0),FeedWatchdog(0)
         for i in range(33):a.observe(2000,i/16)
