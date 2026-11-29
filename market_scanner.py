@@ -22,6 +22,7 @@ from rejection_audit import RejectionAudit
 from feed_watchdog import FeedWatchdog
 from entry_score import selection_key
 from adaptive_stop import local_pivot
+from relative_market import context as relative_market_context
 from websockets.exceptions import WebSocketException
 import websockets
 
@@ -345,6 +346,9 @@ class Scanner:
                                 if universe_evidence is not None:candidate['universe']=universe_evidence
                                 if QUALITY:
                                     q=candidate['quality'];ctx={k:q[k] for k in ('flow_score','progress_pct','move_floor_pct','delta_pct','pace_ratio','early_relaxation_used') if k in q}
+                                    market=relative_market_context(self.tapes,exchange,s,at,1 if candidate['direction']=='up' else -1)
+                                    candidate['quality']['relative_market']=market
+                                    ctx['relative_market']=market
                                     ctx['route']=candidate['scanner_route']
                                     self.candidate_audit.start(key,'scanner_accepted',1 if candidate['direction']=='up' else -1,at,price,now,event,ctx,signal_key(candidate))
                                 self.detected+=1

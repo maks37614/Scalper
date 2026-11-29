@@ -32,6 +32,15 @@ class Tests(unittest.TestCase):
             a.start(k,'scanner_accepted',sign,N,100,N,1,signal_id='id2')
             a.update(k,N+1000,100,3,N+1000)
             self.assertEqual(logs[-1]['status'],'aggregate_id_gap')
+    def test_market_cohorts(self):
+        with closing(sqlite3.connect(':memory:')) as db:
+            db.executescript('CREATE TABLE trades(id TEXT); CREATE TABLE outcomes(id TEXT,outcome TEXT); CREATE TABLE observations(id TEXT,reason TEXT);')
+            a=row('a');a['quality']={'relative_market':{'version':1,'label':'relative_strength'}}
+            b=row('b');c=row('c');c['quality']={'relative_market':{'version':1,'label':'relative_strength'}};c['status']='trade_gap'
+            r=summarize(map(json.dumps,[a,b,c]),db)
+            self.assertEqual(r['market_groups']['relative_strength']['samples'],2)
+            self.assertEqual(r['market_groups']['relative_strength']['complete'],1)
+            self.assertEqual(r['market_groups']['unknown']['samples'],1)
     def test_partial_never_used_in_summary(self):
         with closing(sqlite3.connect(':memory:')) as db:
             db.executescript('CREATE TABLE trades(id TEXT); CREATE TABLE outcomes(id TEXT,outcome TEXT); CREATE TABLE observations(id TEXT,reason TEXT);')
