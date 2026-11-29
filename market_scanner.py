@@ -142,7 +142,7 @@ class Tape:
                 quality,vol=assess_quality(candidate,self.rows,self.micro.rows,at,price)
                 if not quality['accepted']:
                     self.quality_rejection=quality['reason']
-                    self.rejected_context=dict(direction=candidate['direction'],route=candidate['scanner_route'],**{k:quality[k] for k in ('progress_pct','move_floor_pct','delta_pct','pace_ratio') if k in quality})
+                    self.rejected_context=dict(direction=candidate['direction'],route=candidate['scanner_route'],**{k:quality[k] for k in ('progress_pct','move_floor_pct','delta_pct','pace_ratio','adaptive_threshold','early_relaxation_used') if k in quality})
                     # Retry only after a short bounded pause instead of blocking a fresh impulse for 15s.
                     self.last_signal=now-14500;return None
                 candidate.update(quality=quality,volatility=vol,scanner_rank=quality['rank'],window_reference_price=candidate['price'],price=price)

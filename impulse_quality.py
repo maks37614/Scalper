@@ -4,6 +4,7 @@ from statistics import median
 from entry_potential import evaluate as potential
 from entry_book_context import evaluate as book_context, corridor, depth_dynamics, capture_depth
 from entry_trade_match import match as match_trades
+from adaptive_entry import movement_threshold
 
 VERSION=1
 REASONS=('history','weak_move','weak_delta','weak_pace','micro_missing','micro_stall','opposite_flow','retracing','weakening','inefficient','late_chase','live_flow','extended_impulse','quote_reversal','book_missing','opposing_wall','exit_depth','below_cost','bad_evidence')
@@ -67,10 +68,12 @@ def assess(signal,rows,micro_rows,at,price):
     if not raw:return out,v
     duration=5000 if route=='flow_5s' else 1000 if route=='shock_1s' else raw['window_ms']
     progress=sign*raw['movePct']
-    floor=max(.25,min(.60,2*v['medianRangePct']*math.sqrt(duration/5000)))
     baseline=max(5000.,sum(r[5]+r[6] for r in rows if end-60<=r[0]<end-15)*60/45)
     acceleration=raw['usd']*60000/duration/baseline
-    out.update(progress_pct=progress,move_floor_pct=floor,delta_pct=sign*raw['deltaPct'],pace_ratio=acceleration)
+    threshold=movement_threshold(rows,end,duration,v,sign*raw['deltaPct'],acceleration)
+    floor=threshold['applied_pct']
+    out.update(progress_pct=progress,move_floor_pct=floor,delta_pct=sign*raw['deltaPct'],pace_ratio=acceleration,
+               adaptive_threshold=threshold,early_relaxation_used=progress< threshold['legacy_pct'] and progress>=floor)
     def reject(reason):
         out['reason']=reason
         return out,v

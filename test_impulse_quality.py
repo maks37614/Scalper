@@ -102,6 +102,18 @@ class Tests(unittest.TestCase):
         q,v=assess(s,r,m,N,s['price']);self.assertTrue(q['accepted']);self.assertIsNotNone(v)
         for k in ('100','250','500','1000','3000','5000'):
             self.assertIn('pace_ratio',q['windows'][k])
+    def test_early_threshold_integration_both_directions(self):
+        for sign in (1,-1):
+            s,r,m=sample(sign)
+            s.update(scanner_route='micro_250ms',micro_window=dict(usd=5000,movePct=sign*.23,deltaPct=sign*80,window_ms=250))
+            q,v=assess(s,r,m,N,s['price'])
+            self.assertTrue(q['accepted'],q)
+            self.assertTrue(q['early_relaxation_used'])
+            self.assertAlmostEqual(q['move_floor_pct'],.20)
+            s['micro_window']['deltaPct']=sign*59
+            q,v=assess(s,r,m,N,s['price'])
+            self.assertEqual(q['reason'],'weak_move')
+            self.assertFalse(q['early_relaxation_used'])
     def test_missing_micro(self):
         s,r,m=sample()
         self.assertEqual(assess(s,r,[],N,s['price'])[0]['reason'],'micro_missing')
