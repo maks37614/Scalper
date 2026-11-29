@@ -1,6 +1,7 @@
 """Contemporaneous quote and displayed-depth context; no proof of absorption."""
 from statistics import median
 import math
+from entry_path import visible_path
 
 
 def evaluate(signal,quote,now,book=None,context=None):
@@ -65,7 +66,8 @@ def corridor(book,quote,sign,windows,hurdle):
                 visible_extent_bps=extent,horizon_bps=horizon,opposing_10bps_usd=near,
                 opposing_25bps_usd=band(ahead,25),opposing_50bps_usd=band(ahead,50),
                 opposing_horizon_usd=total,support_10bps_usd=band(behind,10),
-                aggressive_usd_per_second=pace,near_flow_ratio=near_ratio,path_flow_ratio=path_ratio)
+                aggressive_usd_per_second=pace,near_flow_ratio=near_ratio,path_flow_ratio=path_ratio,
+                visible_path=visible_path(ahead,behind,pace))
 
 
 def capture_depth(book,quote):

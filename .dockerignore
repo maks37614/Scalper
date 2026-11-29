@@ -45,3 +45,4 @@
 !market_universe.py
 !entry_trade_match.py
 !rejection_audit.py
+!entry_path.py

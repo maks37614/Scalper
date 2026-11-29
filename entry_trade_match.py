@@ -5,6 +5,7 @@ import os
 import tempfile
 from collections import deque
 from signal_diagnostics import key
+from entry_path import wall_passage
 
 MAX_ROWS=128
 MAX_BYTES=256*1024
@@ -44,7 +45,7 @@ def read_tape(path,signal,now):
     except (OSError,ValueError,KeyError,TypeError,AttributeError):return None
 
 def match(previous,current,sign,rows,start,end):
-    out=dict(label='unavailable',coverage='unknown')
+    out=dict(label='unavailable',coverage='unknown',wall_passage=dict(label='unavailable',coverage='unknown'))
     if previous is None or current is None or not rows:return out
     if type(start) is not int or type(end) is not int or not 50<=end-start<=300:return out
     if current[1]<=previous[1]:return out
@@ -64,6 +65,7 @@ def match(previous,current,sign,rows,start,end):
     if rows[0][0]>=start or rows[-1][0]<=end:return out
     # Boundary timestamps have ambiguous ordering across feeds.
     if any(row[0] in (start,end) for row in rows):return out
+    out['wall_passage']=wall_passage(previous,current,sign,traded)
     before=previous[3 if sign==1 else 4];after=current[3 if sign==1 else 4]
     if not before or not after:return out
     old=dict(before);new=dict(after)

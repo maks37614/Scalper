@@ -179,6 +179,7 @@ def entry_gate(signal,q,now,position,fee,slip,book,ioc_exit=None,require_ioc=Fal
     evidence['depth_dynamics']=dynamics
     matched=match_trades(previous_depth,capture_depth(book,q),sign,tape_rows,previous_transaction_at,getattr(book,'transaction_at',None))
     evidence['trade_match']=matched
+    evidence['liquidity_path']=dict(bands=path['visible_path'],wall_passage=matched['wall_passage'])
     if path['label']=='opposing_barrier':return reject('quality_opposing_barrier')
     if dynamics['label'] in ('opposing_build','support_withdrawal'):return reject('quality_'+dynamics['label'])
     if matched['label']=='absorption_candidate':return reject('quality_absorption_candidate')

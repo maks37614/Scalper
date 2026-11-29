@@ -59,6 +59,16 @@ class Tests(unittest.TestCase):
             reason,e=entry_gate(s,q,N+100,p,.0006,.0005,b,previous_depth=previous,tape_rows=rows(sign,40000),previous_transaction_at=N)
             self.assertEqual(reason,'quality_absorption_candidate',e)
             self.assertIsNone(entry_gate(s,q,N+100,p,.0006,.0005,b,previous_depth=previous)[0])
+    def test_crossing_requires_aligned_directional_trades(self):
+        from test_entry_path import pair
+        for sign in (-1,1):
+            a,b,p=pair(sign)
+            r=[[N-10,1,p,100,sign],[N+50,2,p,60000,sign],[N+110,3,p,100,sign]]
+            self.assertEqual(match(a,b,sign,r,N,N+100)['wall_passage']['label'],'crossed_with_trade_evidence')
+            r[1][4]=-sign
+            self.assertEqual(match(a,b,sign,r,N,N+100)['wall_passage']['label'],'crossed_without_sufficient_trade_evidence')
+            r[1][1]=8
+            self.assertEqual(match(a,b,sign,r,N,N+100)['wall_passage']['label'],'unavailable')
     def test_buffer_and_identity(self):
         t=CandidateTape(S)
         for i in range(140):t.push(N+i,i,100.,100.,1)
