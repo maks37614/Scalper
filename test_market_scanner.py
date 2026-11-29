@@ -71,6 +71,16 @@ class Tests(unittest.TestCase):
         self.assertEqual(first['event_age_ms'],1850)
         self.assertEqual(first['publication_delay_ms'],150)
         self.assertEqual(last['reason'],'future_trade')
+    def test_watchdog_snapshot_is_visible_to_health(self):
+        from feed_watchdog import FeedWatchdog
+        from signal_diagnostics import sanitize_source
+        s=Scanner();w=FeedWatchdog(1.);w.observe(200,2.);w.observe(1800,2.1)
+        s.watchdogs['binance',1]=w;s.watchdog_reconnects=3
+        with patch('market_scanner.time.monotonic',return_value=2.2):
+            meta=sanitize_source(s.snapshot(N)[2])
+        self.assertEqual(meta['watchdog_reconnects'],3)
+        self.assertEqual(meta['watchdog_shards']['binance:1']['late'],1)
+        self.assertEqual(meta['watchdog_shards']['binance:1']['fresh_age_ms'],200)
     def test_disconnected_shard(self):
         s=Scanner();s.candidates['binance','XUSDT']=dict(decision_at=N,scanner_rank=1)
         s.clear('binance',['XUSDT'])

@@ -26,10 +26,22 @@ def sanitize_source(raw):
             out['binance_hot_hints']=list(dict.fromkeys(s for s in hints[:4] if isinstance(s,str) and re.fullmatch(r'[A-Z0-9]{1,32}USDT',s)))
         hint=raw.get('binance_hot_hint')
         if isinstance(hint,str) and re.fullmatch(r'[A-Z0-9]{1,32}USDT',hint):out['binance_hot_hint']=hint
-        for k in ('audit_started','audit_finished','audit_skipped','audit_active','binance_universe','universe_daily','universe_eligible','quality_enabled','quality_rejected','detected','overflow','reconnects','catalog_errors','stale_events','micro_enabled','micro_100','micro_250','micro_500','binance_catalog','binance_subscribed','binance_fresh','bybit_catalog','bybit_subscribed','bybit_fresh'):
+        for k in ('watchdog_reconnects','watchdog_stale_reconnects','watchdog_idle_reconnects','audit_started','audit_finished','audit_skipped','audit_active','binance_universe','universe_daily','universe_eligible','quality_enabled','quality_rejected','detected','overflow','reconnects','catalog_errors','stale_events','micro_enabled','micro_100','micro_250','micro_500','binance_catalog','binance_subscribed','binance_fresh','bybit_catalog','bybit_subscribed','bybit_fresh'):
             v=raw.get(k)
             if type(v) is int and 0<=v<=10**12:out[k]=v
         if valid_time(raw.get('universe_ticker_at')):out['universe_ticker_at']=raw['universe_ticker_at']
+        shards=raw.get('watchdog_shards')
+        if isinstance(shards,dict):
+            cleaned={}
+            for k,v in list(shards.items())[:64]:
+                if not isinstance(k,str) or not re.fullmatch(r'(binance|bybit):[0-9]{1,3}',k) or not isinstance(v,dict):continue
+                row={}
+                for name in ('received','late','future','stale_streak','last_trade_age_ms','fresh_age_ms'):
+                    n=v.get(name)
+                    if n is None and name in ('last_trade_age_ms','fresh_age_ms'):row[name]=None
+                    elif type(n) is int and (-10**12 if name=='last_trade_age_ms' else 0)<=n<=10**12:row[name]=n
+                cleaned[k]=row
+            out['watchdog_shards']=cleaned
         reasons=raw.get('quality_reasons')
         if isinstance(reasons,dict):
             from impulse_quality import REASONS as quality_reasons

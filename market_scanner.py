@@ -19,6 +19,7 @@ from impulse_quality import assess as assess_quality, still_valid, REASONS as QU
 from market_universe import Universe,volume_trade,MIN_24H,TICKER_TTL
 from entry_trade_match import CandidateTape,publish_tape,MAX_ROWS
 from rejection_audit import RejectionAudit
+from feed_watchdog import FeedWatchdog
 from websockets.exceptions import WebSocketException
 import websockets
 
@@ -218,6 +219,7 @@ class Scanner:
         self.changed=asyncio.Event()
         self.hints=[];self.hint_at=0
         self.stale_log_at={};self.rejection_audit=RejectionAudit();self.audit_at=0
+        self.watchdogs={};self.watchdog_reconnects=0;self.watchdog_stale_reconnects=0;self.watchdog_idle_reconnects=0
         self.quality_rejected={k:0 for k in QUALITY_REASONS};self.detected=0;self.micro_counts={100:0,250:0,500:0};self.stale_events=0;self.reconnects=0;self.catalog_errors=0
 
     def withdraw(self,key,reason,now,trade_at=None,price=None):
@@ -261,6 +263,7 @@ class Scanner:
     async def stream(self,exchange,symbols,index):
         scope=(exchange,index);allowed=set(symbols);delay=1
         while True:
+            watchdog=None
             try:
                 async with websockets.connect(URLS[exchange],open_timeout=8,close_timeout=.5,max_queue=8,max_size=1024*1024,ping_interval=15,ping_timeout=10) as ws:
                     topics=[s.lower()+'@aggTrade' if exchange=='binance' else 'publicTrade.'+s for s in symbols]
@@ -268,24 +271,33 @@ class Scanner:
                     await ws.send(json.dumps(req))
                     ack=False;ping=time.monotonic();ack_deadline=ping+10
                     while True:
-                        if not ack and time.monotonic()>=ack_deadline:raise TimeoutError('subscription acknowledgement')
+                        mono=time.monotonic()
+                        if not ack and mono>=ack_deadline:raise TimeoutError('subscription acknowledgement')
+                        if watchdog is not None and watchdog.reason(mono):raise TimeoutError('feed freshness watchdog')
                         if exchange=='bybit' and time.monotonic()-ping>=18:
                             await ws.send('{"op":"ping"}');ping=time.monotonic()
-                        raw=await asyncio.wait_for(ws.recv(),timeout=12)
+                        # Control frames must not extend the fresh-trade deadline.
+                        deadline=ack_deadline if watchdog is None else (watchdog.last_fresh if watchdog.last_fresh is not None else watchdog.started)+12
+                        if watchdog is not None and watchdog.streak>=32 and watchdog.stale_since is not None:
+                            deadline=min(deadline,watchdog.stale_since+2)
+                        raw=await asyncio.wait_for(ws.recv(),timeout=max(.001,min(12,deadline-time.monotonic())))
                         msg=json.loads(raw)
                         if not isinstance(msg,dict):continue
                         if msg.get('success') is False or ('code' in msg and 'msg' in msg):raise ValueError('subscription rejected')
                         if (exchange=='binance' and msg.get('id')==1 and 'result' in msg and msg['result'] is None) or (exchange=='bybit' and msg.get('op')=='subscribe' and msg.get('success') is True):
-                            ack=True;delay=1;self.shards[scope]=(len(symbols),NOW())
+                            if not ack:
+                                ack=True;watchdog=FeedWatchdog(time.monotonic());self.watchdogs[scope]=watchdog
+                                self.shards[scope]=(len(symbols),NOW());self.changed.set()
                         if not ack:continue
                         now=NOW()
-                        if self.universe is not None:
-                            observation=volume_trade(msg,allowed)
-                            if observation is not None:
-                                vs,vat,vid,vusd=observation
-                                self.universe.record(vs,vat,vid,vusd,now)
-                                if 0<=now-vat<=1500:self.shards[scope]=(len(symbols),now)
+                        observation=volume_trade(msg,allowed) if exchange=='binance' else None
+                        if observation is not None:
+                            vs,vat,vid,vusd=observation
+                            watchdog.observe(now-vat,time.monotonic())
+                            if self.universe is not None:self.universe.record(vs,vat,vid,vusd,now)
+                            if 0<=now-vat<=1500:self.shards[scope]=(len(symbols),now)
                         for s,at,price,usd,sign,event in trade_rows(exchange,msg,allowed):
+                            if observation is None:watchdog.observe(now-at,time.monotonic())
                             key=(exchange,s)
                             if not 0<=now-at<=1500:
                                 self.note_stale(scope,s,at,now,msg)
@@ -330,14 +342,22 @@ class Scanner:
                             if active is not None and key in self.candidates and at==tape.last_at and event==tape.last_id:
                                 active.push(at,event,price,usd,sign)
                             elif key not in self.candidates:self.entry_tapes.pop(key,None)
+                        if watchdog.stable(time.monotonic()):delay=1
                         # Yield even while the websocket queue is continuously full.
                         await asyncio.sleep(0)
             except asyncio.CancelledError:raise
             except (OSError,ValueError,TypeError,TimeoutError,WebSocketException) as exc:
                 self.reconnects+=1
-                print(json.dumps(dict(event='scanner_reconnect',exchange=exchange,shard=index,error=type(exc).__name__)),flush=True)
+                mono=time.monotonic()
+                reason=watchdog.reason(mono) if watchdog is not None and isinstance(exc,TimeoutError) else None
+                if reason:
+                    self.watchdog_reconnects+=1
+                    if reason=='stale_burst':self.watchdog_stale_reconnects+=1
+                    else:self.watchdog_idle_reconnects+=1
+                    print(json.dumps(dict(event='scanner_watchdog_reconnect',exchange=exchange,shard=index,reason=reason,backoff_seconds=delay,**watchdog.snapshot(mono))),flush=True)
+                print(json.dumps(dict(event='scanner_reconnect',exchange=exchange,shard=index,error=type(exc).__name__,backoff_seconds=delay)),flush=True)
             finally:
-                self.shards.pop(scope,None);self.clear(exchange,symbols)
+                self.watchdogs.pop(scope,None);self.shards.pop(scope,None);self.clear(exchange,symbols)
             await asyncio.sleep(delay);delay=min(30,delay*2)
 
     async def exchange(self,exchange):
@@ -400,6 +420,9 @@ class Scanner:
             meta[e+'_catalog']=self.catalogs.get(e,0)
             meta[e+'_subscribed']=sum(n for (exchange,_),(n,at) in self.shards.items() if exchange==e and 0<=now-at<=15000)
             meta[e+'_fresh']=sum(1 for (exchange,_),t in self.tapes.items() if exchange==e and 0<=now-t.last_at<=60000)
+        mono=time.monotonic()
+        meta.update(watchdog_reconnects=self.watchdog_reconnects,watchdog_stale_reconnects=self.watchdog_stale_reconnects,watchdog_idle_reconnects=self.watchdog_idle_reconnects,
+                    watchdog_shards={f'{e}:{i}':w.snapshot(mono) for (e,i),w in self.watchdogs.items()})
         meta.update(audit_started=self.rejection_audit.started,audit_finished=self.rejection_audit.finished,audit_skipped=self.rejection_audit.skipped,audit_active=self.rejection_audit.count)
         if now-self.hint_at>=200:
             allowed=(lambda s:self.universe.evidence(s,now) is not None) if self.universe is not None else None
@@ -423,7 +446,7 @@ async def main():
         while True:
             scanner.changed.clear()
             signals,status,meta=scanner.snapshot(NOW())
-            signature=(status,tuple((s['exchange'],s['symbol'],s['signal_at']) for s in signals),tuple(meta.get('binance_hot_hints',())))
+            signature=(status,tuple((s['exchange'],s['symbol'],s['signal_at']) for s in signals),tuple(meta.get('binance_hot_hints',())),meta.get('binance_subscribed',0),meta.get('bybit_subscribed',0))
             if signature!=previous or time.monotonic()-last>=.8:
                 seen=publish(path,signals,status,meta,seen);previous=signature;last=time.monotonic()
             if QUALITY and time.monotonic()-tape_last>=.05:

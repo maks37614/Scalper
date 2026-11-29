@@ -47,3 +47,4 @@
 !rejection_audit.py
 !entry_path.py
 !adaptive_entry.py
+!feed_watchdog.py
