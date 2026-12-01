@@ -2,7 +2,7 @@
 import asyncio, fcntl, json, math, os, re, signal, sqlite3, time
 from pathlib import Path
 from warm_quotes import WarmPool, connect, subscription
-from strategy import MODES, stop_distance, next_exit
+from strategy import MODES, stop_distance, next_exit, adaptive_target
 from trade_flow import Flow, collect, should_exit
 from depth_book import DepthBook
 from liquidity import LiquidityAudit
@@ -43,6 +43,8 @@ IOC_TOLERANCE=setting('SCALPER_IOC_TOLERANCE_BPS',50,1,1000)/10000
 FEES={e:setting('SCALPER_'+e.upper()+'_TAKER_FEE',FEE,0,.01) for e in (('binance',) if BINANCE_ONLY else ('binance','bybit'))}
 RULES=RuleCache()
 STRATEGY_LABEL=('quality_exec_structural_'+STRATEGY if EXECUTION else 'quality_structural_'+STRATEGY) if QUALITY else ('reverse_exec_net30_30_'+STRATEGY if EXECUTION else 'reverse_market_net30_30_'+STRATEGY if REVERSE else STRATEGY)
+ADAPTIVE_TARGET=QUALITY and STRATEGY=='adaptive' and os.getenv('SCALPER_ADAPTIVE_TARGET','0')=='1'
+if ADAPTIVE_TARGET:STRATEGY_LABEL+='_target_v1'
 FLOW_EXIT=os.getenv('SCALPER_FLOW_EXIT','0')=='1'
 DEPTH=os.getenv('SCALPER_DEPTH','0')=='1'
 SHADOW=os.getenv('SCALPER_SHADOW','1')=='1'
@@ -381,6 +383,9 @@ async def session(s,ledger,pool=None):
                 rejection,quality_evidence=entry_gate(s,q,NOW(),p,fee,SLIP,book,available_exit,EXECUTION,previous_depth=previous_depth,tape_rows=tape_rows,previous_transaction_at=previous_transaction_at,depth_history=depth_history)
                 if rejection:
                     ledger.record(s,rejection,evidence(q,NOW(),p));log('quality_reject',symbol=symbol,reason=rejection);return
+                if ADAPTIVE_TARGET:
+                    target_fraction,target_source=adaptive_target(p['stop_distance'],s.get('quality'),quality_evidence)
+                    p.update(target=p['entry']*(1+p['sign']*target_fraction),target_source=target_source,target_fraction=target_fraction)
                 p.update(strategy=STRATEGY_LABEL,base_strategy=STRATEGY,quality_version=1,fee=fee,planned_risk=p['qty']*(abs(p['entry']-p['stop']*(1-p['sign']*SLIP))+fee*(p['entry']+p['stop']*(1-p['sign']*SLIP))))
             admission_now=NOW()
             if not eligible(s,admission_now):

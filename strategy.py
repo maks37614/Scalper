@@ -23,6 +23,36 @@ def stop_distance(mode,evidence,spread):
     if raw>.005:return None,'volatility_excess'
     return raw,'hunter_5s'
 
+def adaptive_target(stop_fraction, quality, evidence):
+    """Experimental gross price target for paper-only A/B cohorts.
+    Missing evidence keeps the existing 0.9% baseline. No prediction of liquidity.
+    """
+    if not bounded(stop_fraction,.0015,.005) or not isinstance(quality,dict) or not isinstance(evidence,dict):
+        return .009,'baseline'
+    if quality.get('accepted') is not True or evidence.get('accepted') is not True:
+        return .009,'baseline'
+    delta=quality.get('delta_pct');pace=quality.get('pace_ratio');progress=quality.get('progress_pct')
+    floor=quality.get('move_floor_pct')
+    cost=evidence.get('cost') or {}
+    hurdle=cost.get('full_size_hurdle_bps')
+    if not (bounded(delta,0,100) and bounded(pace,0,1e9) and bounded(progress,0,100)
+            and bounded(floor,.000001,100) and bounded(hurdle,0,1000)):
+        return .009,'baseline'
+    book=evidence.get('book') or {}
+    phase=quality.get('phase') or {}
+    dynamics=evidence.get('depth_dynamics') or {}
+    # Do not infer a clear path beyond observed depth.
+    strong=(delta>=60 and pace>=6 and progress>=1.5*floor
+            and phase.get('label')=='fresh_or_mixed'
+            and dynamics.get('label')=='opposing_reduced_with_progress'
+            and book.get('label')!='opposing_wall')
+    weak=book.get('label')=='opposing_wall' or delta<45 or pace<4
+    tier=.012 if strong else .006 if weak else .009
+    required=max(1.8*stop_fraction,2*hurdle/10000)
+    if required>.012:return .009,'baseline_cost_limit'
+    return min(.012,max(tier,required)), 'strong' if strong else 'cautious' if weak else 'normal'
+
+
 def next_exit(p,quote,elapsed_ms,state,fee=.0006,slip=.0005):
     """Update only on fresh executable quotes. No market-flow claim."""
     sign=p['sign'];entry=p['entry'];original=p['stop'];target=p['target']

@@ -1,5 +1,5 @@
 import unittest
-from strategy import volatility,stop_distance,next_exit
+from strategy import volatility,stop_distance,next_exit,adaptive_target
 V=dict(baselineWindows=9,medianRangePct=.05,p90RangePct=.10,recentRangePct=.40)
 
 class StrategyTest(unittest.TestCase):
@@ -28,4 +28,15 @@ class StrategyTest(unittest.TestCase):
         self.assertEqual(next_exit(p,99.6,16000,{}),'stop')
         self.assertEqual(next_exit(p,101,16000,{}),'target')
         self.assertEqual(next_exit(p,100,16000,{}),'timeout')
+    def test_adaptive_target_tiers_and_fallback(self):
+        q=dict(accepted=True,delta_pct=65,pace_ratio=8,progress_pct=.5,move_floor_pct=.3,phase=dict(label='fresh_or_mixed'))
+        e=dict(accepted=True,cost=dict(full_size_hurdle_bps=20),book=dict(label='no_wall'),depth_dynamics=dict(label='opposing_reduced_with_progress'))
+        self.assertEqual(adaptive_target(.003,q,e),(.012,'strong'))
+        self.assertEqual(adaptive_target(.002,dict(q,delta_pct=40),e),(.006,'cautious'))
+        self.assertEqual(adaptive_target(.003,dict(q,pace_ratio=5),e),(.009,'normal'))
+        self.assertEqual(adaptive_target(.003,q,None),(.009,'baseline'))
+        self.assertEqual(adaptive_target(.003,dict(q,delta_pct=float('nan')),e),(.009,'baseline'))
+        self.assertAlmostEqual(adaptive_target(.005,dict(q,delta_pct=40),e)[0],.009)
+        self.assertEqual(adaptive_target(.003,q,dict(e,cost=dict(full_size_hurdle_bps=100))),(.009,'baseline_cost_limit'))
+
 if __name__=='__main__':unittest.main()

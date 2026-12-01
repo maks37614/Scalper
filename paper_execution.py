@@ -37,7 +37,14 @@ def rules(exchange,row):
         lot=row['lotSizeFilter'];step=decimal(lot['qtyStep']);minimum=decimal(lot['minOrderQty'])
         maximum=decimal(lot['maxMktOrderQty']);notional=decimal(lot['minNotionalValue'])
     if step<=0 or maximum<=0 or minimum>maximum:raise ValueError('invalid instrument bounds')
-    return dict(step=str(step),minimum=str(minimum),maximum=str(maximum),notional=str(notional))
+    result=dict(step=str(step),minimum=str(minimum),maximum=str(maximum),notional=str(notional))
+    # Optional display metadata only: a missing price filter must not affect order admission.
+    try:
+        raw=filters.get('PRICE_FILTER',{}).get('tickSize') if exchange=='binance' else row.get('priceFilter',{}).get('tickSize')
+        tick=decimal(raw)
+        if tick>0:result['price_tick']=str(tick)
+    except (ValueError,TypeError,ArithmeticError,AttributeError):pass
+    return result
 
 
 def round_qty(qty,rule):
