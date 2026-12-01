@@ -1,5 +1,7 @@
 """Local-only read-only paper-trading statistics. TLS/auth belong to the host proxy."""
 import html
+import math
+from decimal import Decimal, InvalidOperation
 import json
 import sqlite3
 import time
@@ -24,6 +26,34 @@ from risk_budget import daily_budget,money
 
 def number(value, digits=2):
     return '—' if value is None else f'{value:.{digits}f}'
+
+def trade_price(value, position):
+    """Approximate display only; never quantize the stored paper execution."""
+    if type(value) not in (int,float) or not math.isfinite(value) or value<=0:
+        return '—'
+    tick=(position.get('execution_rules') or {}).get('price_tick')
+    try:
+        d=Decimal(str(tick))
+        if not d.is_finite() or d<=0:raise ValueError('invalid tick')
+        digits=max(0,min(16,-d.normalize().as_tuple().exponent))
+    except (InvalidOperation,ValueError,TypeError):
+        # Historic trades have no price filter; preserve about six significant digits.
+        digits=max(0,min(16,5-math.floor(math.log10(value))))
+    result=f'{value:.{digits}f}'
+    if float(result)==0:return f'{value:.6g}'
+    return result
+
+def trade_levels(position):
+    entry=position.get('entry');stop=position.get('stop');target=position.get('target')
+    sign=position.get('sign')
+    if not all(type(v) in (int,float) and math.isfinite(v) and v>0 for v in (entry,stop,target)) or sign not in (-1,1):
+        return None,None,None
+    risk=sign*(entry-stop)/entry*100;reward=sign*(target-entry)/entry*100
+    return risk,reward,reward/risk if risk>0 and reward>0 else None
+
+def level_display(value,position,pct):
+    label=trade_price(value,position)
+    return label if pct is None else f'{label} ({pct:.3f}%)'
 
 def timestamp(value):
     return '—' if value is None else datetime.fromtimestamp(value / 1000, timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
@@ -322,12 +352,13 @@ def render():
             p = json.loads(trade['position'])
             execution=trade.get('execution',{});flow=trade.get('flow',{});depth=trade.get('depth',{});entry_fill=p.get('entry_fill') or {};exit_fill=depth.get('exit_fill') or {};liquidity=depth.get('liquidity',{});counts=liquidity.get('counts',{});vacuum=depth.get('vacuum',{});impulse=depth.get('impulse',{});candidate=impulse.get('candidate') or {};entry_audit=trade.get('entry_audit',{});entry_impulse=entry_audit.get('impulse') or {};position_audit=depth.get('position_audit') or {}
             quality=compare(position_audit.get('best_net'),trade['net'])
-            values = [timestamp(trade['opened']),signal.get('exchange',''),signal.get('symbol',''),
+            risk_pct,reward_pct,rr=trade_levels(p)
+            values = [timestamp(trade['opened']),signal.get('exchange',''),
                       'LONG' if p['sign']==1 else 'SHORT',
-                      number(p.get('entry'),8),number(p.get('stop'),8),number(p.get('target'),8),
-                      number(trade['exit'],8),p.get('strategy','fixed'),trade['reason'] or 'open',money(trade['net']),money(p['entry']*p['qty']),execution.get('route','—'),execution.get('decision_age_ms','—'),number(execution.get('best_bps')),number(execution.get('worst_bps')),execution.get('hold_ms') if execution.get('hold_ms') is not None else '—',flow.get('status','—'),number(flow.get('recent_delta_pct')),number(flow.get('recent_usd')),number(flow.get('pace_ratio')),p.get('fill_model','bbo'),number(entry_fill.get('impact_bps')),number(exit_fill.get('impact_bps')),entry_fill.get('levels','—'),exit_fill.get('levels','—'),number(liquidity.get('largest_usd')),counts.get('depletion','—'),counts.get('refill','—'),counts.get('absorption_candidate','—'),vacuum.get('opposing',{}).get('events','—'),vacuum.get('support',{}).get('events','—'),candidate.get('kind','Немає ознаки' if impulse else '—'),('Так' if candidate['opposing_flow'] else 'Ні') if candidate else '—',number(entry_audit.get('signed_entry_bps')),number(entry_audit.get('mid_move_bps')),number(entry_audit.get('execution_cost_bps')),entry_audit.get('hunter_delay_ms','—'),entry_impulse.get('label','—'),number(entry_impulse.get('pace_ratio')),number(entry_impulse.get('delta5')),number(entry_impulse.get('delta_prev10')),number(entry_impulse.get('move15_pct')),number(position_audit.get('best_net')),number(position_audit.get('worst_net')),number(position_audit.get('drawdown_usd')),position_audit.get('samples','—'),position_audit.get('missing','—'),position_audit.get('max_gap_ms') if position_audit.get('max_gap_ms') is not None else '—',number(quality['gap']),number(quality['ratio'])]
-            rows.append('<tr><td><a href="'+esc(link(trade['id']))+'">Графік</a></td>'+''.join(f'<td>{esc(v)}</td>' for v in values)+'</tr>')
-        table = '<div class="scroll"><table><thead><tr>' + ''.join(f'<th>{h}</th>' for h in ('Деталі','Час UTC','Біржа','Монета','Сторона','Вхід','SL','TP','Вихід','Стратегія','Причина','PnL USDT','Номінал USDT','WS','Вхід мс','MFE bps','MAE bps','Утримання мс','Потік','Delta 2с %','Обсяг 2с USDT','Темп 2с/2с','Модель','Вхід impact bps','Вихід impact bps','Рівнів вхід','Рівнів вихід','Макс. щільність USDT','Зменшення','Відновлення','Можл. поглинання','Вакуум проти руху','Вакуум підтримки','Ознака невдалого імпульсу','Протилежна Delta','Відхилення входу bps','Рух mid bps','Витрати входу bps','Детектор мс','Стан імпульсу на вході','Темп 5с/попер. 10с','Delta 5с за напрямом %','Delta попер. 10с %','Рух 15с за напрямом %','Макс. модельний PnL USDT','Мін. модельний PnL USDT','Просадка позиції USDT','Доступні оцінки','Немає ліквідності','Макс. інтервал оцінок мс','Різниця до піку USDT','Реалізація піку %')) + '</tr></thead><tbody>' + (''.join(rows) or '<tr><td colspan="52">Угод ще немає.</td></tr>') + '</tbody></table></div>'
+                      trade_price(p.get('entry'),p),level_display(p.get('stop'),p,risk_pct),level_display(p.get('target'),p,reward_pct),number(rr),
+                      trade_price(trade['exit'],p),p.get('strategy','fixed'),trade['reason'] or 'open',money(trade['net']),money(p['entry']*p['qty']),execution.get('route','—'),execution.get('decision_age_ms','—'),number(execution.get('best_bps')),number(execution.get('worst_bps')),execution.get('hold_ms') if execution.get('hold_ms') is not None else '—',flow.get('status','—'),number(flow.get('recent_delta_pct')),number(flow.get('recent_usd')),number(flow.get('pace_ratio')),p.get('fill_model','bbo'),number(entry_fill.get('impact_bps')),number(exit_fill.get('impact_bps')),entry_fill.get('levels','—'),exit_fill.get('levels','—'),number(liquidity.get('largest_usd')),counts.get('depletion','—'),counts.get('refill','—'),counts.get('absorption_candidate','—'),vacuum.get('opposing',{}).get('events','—'),vacuum.get('support',{}).get('events','—'),candidate.get('kind','Немає ознаки' if impulse else '—'),('Так' if candidate['opposing_flow'] else 'Ні') if candidate else '—',number(entry_audit.get('signed_entry_bps')),number(entry_audit.get('mid_move_bps')),number(entry_audit.get('execution_cost_bps')),entry_audit.get('hunter_delay_ms','—'),entry_impulse.get('label','—'),number(entry_impulse.get('pace_ratio')),number(entry_impulse.get('delta5')),number(entry_impulse.get('delta_prev10')),number(entry_impulse.get('move15_pct')),number(position_audit.get('best_net')),number(position_audit.get('worst_net')),number(position_audit.get('drawdown_usd')),position_audit.get('samples','—'),position_audit.get('missing','—'),position_audit.get('max_gap_ms') if position_audit.get('max_gap_ms') is not None else '—',number(quality['gap']),number(quality['ratio'])]
+            rows.append('<tr><td>'+esc(signal.get('symbol',''))+' <a href="'+esc(link(trade['id']))+'">Графік</a></td>'+''.join(f'<td>{esc(v)}</td>' for v in values)+'</tr>')
+        table = '<div class="scroll recent-trades"><table><thead><tr>' + ''.join(f'<th>{h}</th>' for h in ('Монета / графік','Час UTC','Біржа','Сторона','Вхід','SL','TP','R:R (брутто)','Вихід','Стратегія','Причина','PnL USDT','Номінал USDT','WS','Вхід мс','MFE bps','MAE bps','Утримання мс','Потік','Delta 2с %','Обсяг 2с USDT','Темп 2с/2с','Модель','Вхід impact bps','Вихід impact bps','Рівнів вхід','Рівнів вихід','Макс. щільність USDT','Зменшення','Відновлення','Можл. поглинання','Вакуум проти руху','Вакуум підтримки','Ознака невдалого імпульсу','Протилежна Delta','Відхилення входу bps','Рух mid bps','Витрати входу bps','Детектор мс','Стан імпульсу на вході','Темп 5с/попер. 10с','Delta 5с за напрямом %','Delta попер. 10с %','Рух 15с за напрямом %','Макс. модельний PnL USDT','Мін. модельний PnL USDT','Просадка позиції USDT','Доступні оцінки','Немає ліквідності','Макс. інтервал оцінок мс','Різниця до піку USDT','Реалізація піку %')) + '</tr></thead><tbody>' + (''.join(rows) or '<tr><td colspan="52">Угод ще немає.</td></tr>') + '</tbody></table></div>'
         table += '<h2>Результати спроб (7 днів)</h2><p>'+esc(' · '.join(str(x['outcome'])+': '+str(x['n']) for x in s['outcomes']) or 'Спроб ще немає.')+'</p>'
         table += '<h2>Спостережені сигнали (7 днів)</h2><p>'+esc(' · '.join(str(x['reason'])+': '+str(x['n']) for x in s['observations']) or 'Нових сигналів ще немає.')+'</p>'
         table += '<h2>Результати окремо за режимами</h2><p>'+esc(' · '.join(str(x['mode'])+': '+str(x['resolved'])+'/'+str(x['n'])+' угод з відомим PnL, '+number(x['net'])+' USDT' for x in s['strategies']) or 'Угод ще немає.')+'</p>'
@@ -379,9 +410,9 @@ def render():
     body = '''<!doctype html><html lang="uk"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="10">
 <title>h00k Scalper</title><style>
-:root{color-scheme:dark;font-family:system-ui,sans-serif}body{margin:0;background:#101319;color:#e7ebf1}main{max-width:1150px;margin:auto;padding:24px}header{display:flex;gap:12px;align-items:center;flex-wrap:wrap}h1{font-size:24px}span{color:#80d8c1;font-size:13px}p,small{color:#aab3c0}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:12px}.metric{border:1px solid #303743;background:#181d26;padding:16px;border-radius:10px;display:grid;gap:8px}strong{font-size:20px}.scroll{overflow:auto}table{width:100%;border-collapse:collapse;font-size:13px;white-space:nowrap}td,th{text-align:left;padding:12px 10px;border-bottom:1px solid #303743}th{color:#aab3c0}footer{color:#aab3c0;font-size:12px;margin-top:20px}
+:root{color-scheme:dark;font-family:system-ui,sans-serif}body{margin:0;background:#101319;color:#e7ebf1}main{max-width:1150px;margin:auto;padding:24px}header{display:flex;gap:12px;align-items:center;flex-wrap:wrap}h1{font-size:24px}span{color:#80d8c1;font-size:13px}p,small{color:#aab3c0}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:12px}.metric{border:1px solid #303743;background:#181d26;padding:16px;border-radius:10px;display:grid;gap:8px}strong{font-size:20px}.scroll{overflow:auto}table{width:100%;border-collapse:collapse;font-size:13px;white-space:nowrap} .recent-trades td:first-child,.recent-trades th:first-child{position:sticky;left:0;z-index:1;background:#181d26;box-shadow:2px 0 3px #0005}.recent-trades td:first-child a{color:#80d8c1;margin-left:4px}td,th{text-align:left;padding:12px 10px;border-bottom:1px solid #303743}th{color:#aab3c0}footer{color:#aab3c0;font-size:12px;margin-top:20px}
 </style></head><body><main><header><h1>h00k Scalper</h1><span>PAPER TRADING · READ ONLY</span></header>'''
-    body += '<p>'+esc(notice)+'</p><section class="grid">'+cards+'</section>'+curve+'<h2>Останні угоди</h2>'+table
+    body += '<p>'+esc(notice)+'</p><section class="grid">'+cards+'</section>'+curve+'<h2>Останні угоди</h2><p>Ціни округлено лише для читання; точні модельні значення — у графіку. SL/TP і R:R до витрат, не фактичний результат.</p>'+table
     body += '<footer>Демо-стратегії: fixed SL 0,30%; adaptive SL 0,15–0,50%. TP 0,90% · Ризик до 0,25%. Реальних ордерів немає. Оновлення кожні 10 секунд.</footer></main></body></html>'
     return status, body.encode('utf-8')
 
