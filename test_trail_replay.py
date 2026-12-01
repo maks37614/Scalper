@@ -1,5 +1,5 @@
 import unittest
-from trail_replay import evaluate,summarize
+from trail_replay import evaluate,summarize,timeout_followthrough,summarize_timeout
 
 P=dict(entry=100.,qty=10.,sign=1,stop=99.7,target=100.9)
 def data(points,p=P,fee=0):
@@ -41,4 +41,29 @@ class Tests(unittest.TestCase):
         r=summarize([full,partial]);self.assertEqual((r['recordings'],r['paired']),(2,1))
         self.assertEqual(r['variants']['net_trail_20_15_v1']['resolved'],2)
         self.assertAlmostEqual(r['variants']['net_trail_20_15_v1']['delta_vs_control'],5)
+    def test_timeout_followthrough_first_sample_and_costs(self):
+        d=data([(15000,100,100.01,100),(19999,100.2,100.21,100.2),(20010,100.3,100.31,100.29),(20020,101,101.01,101),(25010,99.9,99.91,99.89)],fee=.0006)
+        o=timeout_followthrough(d,P,15100,-2)
+        self.assertEqual(o['20000']['sample_ms'],20010)
+        self.assertAlmostEqual(o['20000']['mark_bps'],30)
+        self.assertAlmostEqual(o['20000']['instantaneous_net'],(100.29-100-.0006*200.29)*10)
+        self.assertAlmostEqual(o['20000']['delta_vs_closed_net'],o['20000']['instantaneous_net']+2)
+        self.assertLess(o['25000']['instantaneous_net'],0)
+    def test_timeout_short_and_missing_depth(self):
+        p=dict(P,sign=-1,stop=100.3,target=99.1)
+        d=data([(20000,99.69,99.7,None),(20001,99.59,99.6,99.6),(25501,99.49,99.5,99.5)],p)
+        o=timeout_followthrough(d,p,15100,0)
+        self.assertAlmostEqual(o['20000']['mark_bps'],30)
+        self.assertIsNone(o['20000']['instantaneous_net'])
+        self.assertIsNone(o['25000'])
+        s=summarize_timeout([o,{}])['20000']
+        self.assertEqual((s['total'],s['observed_quotes'],s['full_size_samples'],s['missing_depth'],s['missing_quotes']),(2,1,0,1,1))
+        self.assertIsNone(s['mean_delta_vs_closed_net'])
+    def test_timeout_does_not_invent_future(self):
+        d=data(points((15000,100),(19000,101)))
+        self.assertTrue(all(v is None for v in timeout_followthrough(d,P,15000,0).values()))
+        d=data(points((20000,101),(25000,101)))
+        self.assertIsNone(timeout_followthrough(d,P,20000,0)['20000'])
+        with self.assertRaises(ValueError):timeout_followthrough(d,dict(P,qty=20),15000,0)
+        with self.assertRaises(ValueError):timeout_followthrough(data(points((25000,100),(20000,100))),P,15000,0)
 if __name__=='__main__':unittest.main()
