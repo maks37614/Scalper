@@ -384,7 +384,7 @@ async def session(s,ledger,pool=None):
                 if rejection:
                     ledger.record(s,rejection,evidence(q,NOW(),p));log('quality_reject',symbol=symbol,reason=rejection);return
                 if ADAPTIVE_TARGET:
-                    target_fraction,target_source=adaptive_target(abs(p['stop']/p['entry']-1),s.get('quality'),quality_evidence)
+                    target_fraction,target_source=adaptive_target(p['stop_distance'],s.get('quality'),quality_evidence)
                     p.update(target=p['entry']*(1+p['sign']*target_fraction),target_source=target_source,target_fraction=target_fraction)
                 p.update(strategy=STRATEGY_LABEL,base_strategy=STRATEGY,quality_version=1,fee=fee,planned_risk=p['qty']*(abs(p['entry']-p['stop']*(1-p['sign']*SLIP))+fee*(p['entry']+p['stop']*(1-p['sign']*SLIP))))
             admission_now=NOW()
