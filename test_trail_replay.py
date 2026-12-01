@@ -66,4 +66,21 @@ class Tests(unittest.TestCase):
         self.assertIsNone(timeout_followthrough(d,P,20000,0)['20000'])
         with self.assertRaises(ValueError):timeout_followthrough(d,dict(P,qty=20),15000,0)
         with self.assertRaises(ValueError):timeout_followthrough(data(points((25000,100),(20000,100))),P,15000,0)
+    def test_timeout_report_preserves_missing_recordings(self):
+        import json,sqlite3,zlib
+        from trail_report import report_timeouts
+        with sqlite3.connect(':memory:') as db:
+            db.executescript("""CREATE TABLE trades(id TEXT,position TEXT,reason TEXT,closed INT,net REAL);
+                CREATE TABLE replay_records(id TEXT,payload BLOB);
+                CREATE TABLE execution_metrics(id TEXT,hold_ms INT);""")
+            p=dict(P,strategy='quality_exec_structural_adaptive',fill_model='depth',entry_model='delayed_ioc_depth')
+            for i,reason in [('a','timeout'),('b','timeout'),('c','stop')]:
+                db.execute('INSERT INTO trades VALUES (?,?,?,?,?)',(i,json.dumps(p),reason,100,0))
+            d=data(points((20000,100.2),(25000,100.3)),p);d['version']=1
+            db.execute('INSERT INTO replay_records VALUES (?,?)',('a',zlib.compress(json.dumps(d).encode())))
+            db.execute('INSERT INTO execution_metrics VALUES (?,?)',('a',15100))
+            r=report_timeouts(db,200)
+            self.assertEqual((r['scanned'],r['missing_recordings'],r['invalid']),(2,1,0))
+            h=r['groups'][0]['horizons']['25000']
+            self.assertEqual((h['total'],h['full_size_samples'],h['missing_quotes']),(2,1,1))
 if __name__=='__main__':unittest.main()
