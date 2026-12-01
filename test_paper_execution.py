@@ -11,9 +11,13 @@ class Tests(unittest.TestCase):
             dict(filterType='MARKET_LOT_SIZE',stepSize='0.1',minQty='0.1',maxQty='10'),
             dict(filterType='MIN_NOTIONAL',notional='5')])
         self.assertEqual(rules('binance',row),RULE)
+        row['filters'].append(dict(filterType='PRICE_FILTER',tickSize='0.0100'))
+        self.assertEqual(rules('binance',row),dict(RULE,price_tick='0.0100'))
     def test_bybit_rules(self):
         row=dict(status='Trading',contractType='LinearPerpetual',settleCoin='USDT',lotSizeFilter=dict(qtyStep='0.1',minOrderQty='0.1',maxMktOrderQty='10',minNotionalValue='5'))
         self.assertEqual(rules('bybit',row),RULE)
+        row['priceFilter']=dict(tickSize='0.0001')
+        self.assertEqual(rules('bybit',row),dict(RULE,price_tick='0.0001'))
     def test_round_and_minimum(self):
         self.assertEqual(order_qty(1.29,RULE,100),1.2)
         self.assertEqual(order_qty(.19,RULE,10),0)
