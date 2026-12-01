@@ -49,6 +49,8 @@ FLOW_EXIT=os.getenv('SCALPER_FLOW_EXIT','0')=='1'
 DEPTH=os.getenv('SCALPER_DEPTH','0')=='1'
 SHADOW=os.getenv('SCALPER_SHADOW','1')=='1'
 REPLAY=os.getenv('SCALPER_REPLAY','1')=='1'
+TIMEOUT_AUDIT=os.getenv('SCALPER_TIMEOUT_AUDIT','1')=='1'
+TIMEOUT_AUDIT_END_MS=25500
 RISK_SHADOW=os.getenv('SCALPER_RISK_SHADOW','0')=='1'
 
 def pos(x):
@@ -289,7 +291,7 @@ async def session(s,ledger,pool=None):
     started=time.monotonic(); trace={}; exchange=s['exchange']; symbol=s['symbol']
     fee=FEES[exchange] if EXECUTION else FEE;rule=RULES.get(exchange,symbol) if EXECUTION else None
     exit_arrival=None;exit_trigger_at=None;quality_evidence=None;limit=None;previous_depth=None;previous_transaction_at=None;depth_history=[]
-    route='cold';book=DepthBook(exchange,symbol) if DEPTH else None;depth_evidence=None;liquidity=None;impulse=None;opposing=None;support=None;shadow=None;risk_shadow=None;capture=None;position_audit=None;capture_end='observation_end'
+    route='cold';book=DepthBook(exchange,symbol) if DEPTH else None;depth_evidence=None;liquidity=None;impulse=None;opposing=None;support=None;shadow=None;risk_shadow=None;capture=None;position_audit=None;capture_end='observation_end';timeout_audit_until=None
     def quote_from(msg):return book.update(msg) if book is not None else parse_quote(exchange,symbol,msg)
     def retain_depth(q):
         if QUALITY and book is not None and q is not None:
@@ -451,11 +453,17 @@ async def session(s,ledger,pool=None):
         last=q; last_monotonic=time.monotonic()
         gap=4.5 if exchange=='bybit' else 3.
         while True:
-            deadline=min(last_monotonic+gap,opened_monotonic+MAX_HOLD/1000+gap)
+            deadline=min(last_monotonic+gap,timeout_audit_until if timeout_audit_until is not None else opened_monotonic+MAX_HOLD/1000+gap)
             if not finalized and depth_deadline is not None:deadline=min(deadline,depth_deadline)
             remain=deadline-time.monotonic()
+            if finalized and timeout_audit_until is not None and time.monotonic()>=timeout_audit_until:
+                capture_end='timeout_followthrough_end';return
             if remain<=0:raise TimeoutError('quote gap or exit deadline')
-            raw=await asyncio.wait_for(ws.recv(),timeout=remain)
+            try:raw=await asyncio.wait_for(ws.recv(),timeout=remain)
+            except TimeoutError:
+                if finalized and timeout_audit_until is not None and time.monotonic()>=timeout_audit_until and deadline==timeout_audit_until:
+                    capture_end='timeout_followthrough_end';return
+                raise
             if time.monotonic()>=deadline:raise TimeoutError('late quote')
             q=quote_from(json.loads(raw))
             if time.monotonic()>=deadline:raise TimeoutError('late decoded quote')
@@ -472,6 +480,10 @@ async def session(s,ledger,pool=None):
             if shadow is not None and shadow.pending():ledger.shadow_results(s,shadow.update(q,elapsed,book,FEE,SLIP))
             if risk_shadow is not None and risk_shadow.pending():ledger.risk_shadow_results(s,risk_shadow.update(q,elapsed,book))
             if finalized:
+                if timeout_audit_until is not None:
+                    if elapsed>=25000 or capture.truncated:
+                        capture_end='timeout_followthrough_end';return
+                    continue
                 if not ((shadow and shadow.pending()) or (risk_shadow and risk_shadow.pending())):return
                 continue
             position_audit.observe(q,elapsed,book)
@@ -518,6 +530,10 @@ async def session(s,ledger,pool=None):
                     depth_evidence['exit_fill']=fill if EXECUTION else book.fill(p['sign']==-1,p['qty'],SLIP) if price is not None else None
                 ledger.close(s,reason,price,net,(best,worst,elapsed),flow_evidence,depth_evidence);finalized=True
                 log('exit',symbol=symbol,reason=reason,price=price,net=net,summary=ledger.summary())
+                # Observe only after the actual paper close; no alternative order or ledger update.
+                if reason=='timeout' and QUALITY and EXECUTION and TIMEOUT_AUDIT and capture is not None and not capture.truncated and elapsed<25000:
+                    timeout_audit_until=opened_monotonic+TIMEOUT_AUDIT_END_MS/1000
+                    continue
                 if reason.startswith('unresolved') or not ((shadow and shadow.pending()) or (risk_shadow and risk_shadow.pending())):return
     except asyncio.CancelledError:
         capture_end='shutdown'
